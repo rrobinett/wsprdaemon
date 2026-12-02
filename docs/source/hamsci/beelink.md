@@ -22,7 +22,31 @@ Fan start temperature limit			45	->	40
 Fan Full Speed temperature limit		70	->	60
 PWM SLOPE SETTING			2 PWM  ->	8 PWM
 
+While you are in the BIOS, set two more things before you save.
+
+Power on after an outage.  A receiver runs unattended and must start by itself when the power
+returns.  Look under Chipset, or Advanced > Power, for a setting named "Restore on AC Power Loss",
+"State After G3", "AC Back" or "Power On After Power Failure", and set it to Power On.  Menu
+names vary between BIOS releases.
+
+Graphics memory.  The Beelink holds back 3 or 4 GB of its RAM for the built-in graphics, which a
+receiver never uses.  Leave 64 MB, enough for a text console on an attached monitor, and Linux
+gets the rest.  Skip this if you will use the Beelink for a graphical desktop.
+
+In Advanced > AMD CBS > NBIO Common Options > GFX Configuration (some releases put GFX
+Configuration directly under Advanced or under Chipset):
+
+iGPU Configuration			UMA_AUTO	->	UMA_SPECIFIED   (if offered; it reveals the size setting)
+UMA Frame Buffer Size			Auto	->	64M
+
 Press F4 to save and exit.
+
+After the Beelink restarts, test the power-on setting: pull the power cord for ten seconds and
+plug it back in.  The Beelink should start without anyone pressing the button.  `free -h` should
+now show about 15 GB on a 16 GB machine.
+
+Sigmond stations take the same settings; sigmond's docs/station-firmware.md lists them by
+platform.
 
 ## OS installation
 
