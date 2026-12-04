@@ -1030,6 +1030,63 @@ function wd_reconcile_radiod_band_list() {
     return 2
 }
 
+### Echo the text of a radiod conf as radiod sees it: the conf file itself and every file in its conf.d directory
+### (editor ~ backups excluded).  Either may be missing.
+function wd_radiod_conf_text() {
+    local conf_file=$1
+    [[ -f ${conf_file} ]] && cat "${conf_file}"
+    if [[ -d ${conf_file}.d ]]; then
+        find "${conf_file}.d" -type f ! -name '*~' -print0 2>/dev/null | sort -z | xargs -0 -r cat
+    fi
+    return 0
+}
+
+### Echo the value of 'variable' in '[section]' of the radiod conf text on stdin: comments, quotes and spaces removed,
+### lower-cased.  Section names are matched exactly and case-insensitively, as radiod's iniparser does.
+function wd_radiod_conf_value() {
+    local section=$1 variable=$2
+    awk -v s="${section,,}" -v v="${variable,,}" '
+        /^[[:space:]]*\[/ { line = tolower($0); sub(/^[[:space:]]*\[/, "", line); sub(/\].*/, "", line); in_s = (line == s); next }
+        in_s {
+            line = $0; sub(/[#;].*/, "", line)
+            if (match(line, /^[[:space:]]*[^=[:space:]]+[[:space:]]*=/)) {
+                name = tolower(line); sub(/[[:space:]]*=.*/, "", name); gsub(/[[:space:]]/, "", name)
+                if (name == v) { val = line; sub(/^[^=]*=/, "", val); gsub(/["[:space:]]/, "", val); print tolower(val); exit }
+            }
+        }'
+}
+
+### Echo the front end a radiod conf drives: 'rx888', 'airspyhf', 'airspy', 'rtlsdr', 'sdrplay', ...
+### radiod names its hardware section with [global] 'hardware = <section>', and that section's 'device =' says which
+### driver runs it, so 'hardware = myradio' with '[myradio] device = airspyhf' is an Airspy HF+.  Echoes nothing when
+### the conf names no hardware.
+###
+### WD used to assume every radiod is an RX888: on every start it set gain, description and samprate in an [rx888]
+### section, and when a conf had none it aborted with "expected section [rx888] doesn't exist".  KD2OM's Airspy HF+,
+### which ka9q-radio runs perfectly well, could therefore never be started by WD (reported 2026-12-04).
+function wd_radiod_hardware_type() {
+    local conf_file=$1
+    local conf_text hw_section device
+    conf_text=$( wd_radiod_conf_text "${conf_file}" )
+    hw_section=$( wd_radiod_conf_value global hardware <<< "${conf_text}" )
+    [[ -z ${hw_section} ]] && return 0
+    device=$( wd_radiod_conf_value "${hw_section}" device <<< "${conf_text}" )
+    echo "${device:-${hw_section}}"
+}
+
+### Return 0 if a job in WSPR_SCHEDULE (directly or through a MERG receiver) records the stream named in $1,
+### e.g. 'wwv-iq.local', which is how WD's WWV IQ / GRAPE jobs reach radiod's [WWV-IQ] channel group.
+function wd_schedule_uses_stream() {
+    local stream=${1,,}
+    local active_receivers rx rx_address
+    get_list_of_active_real_receivers active_receivers
+    for rx in ${active_receivers}; do
+        rx_address=$( get_receiver_ip_from_name "${rx}" 2>/dev/null )
+        [[ ${rx_address,,} == "${stream}" ]] && return 0
+    done
+    return 1
+}
+
 ### Standard check: remove obsolete CHU time-station entries (the CHU stations went off air in 2026) from
 ### WSPR_SCHEDULE[] in WD.conf.  Edits WD.conf in place with a timestamped backup, and only applies the change if
 ### the result still parses (bash -n).  WD re-sources WD.conf every cycle, so the change takes effect without a
@@ -1463,20 +1520,53 @@ function build_ka9q_radio() {
         rx888_rf_gain=${RX888_RF_AGC_FIXED_GAIN}   ## This must be a signed INT and shoud be in the range of -5 to 34"
     fi
 
+    ### Which front end this radiod drives.  A conf that does not exist yet is about to be created from the RX888 template,
+    ### and a conf naming no hardware is treated as the RX888 WD always assumed, so both keep the old behaviour.
+    local radiod_hardware
+    radiod_hardware=$( wd_radiod_hardware_type "${ka9q_conf_file_path}" )
+    local radiod_is_rx888="yes"
+    if [[ -n ${radiod_hardware} && ${radiod_hardware} != "rx888" ]]; then
+        radiod_is_rx888="no"
+        wd_logger 1 "radiod@${ka9q_conf_name} drives a '${radiod_hardware}', not an RX888, so WD leaves its hardware section, sample rate and RF gain as the site set them"
+    fi
+
     ### INI/CONF FILE        SECTION   VARIABLE  DESIRED VALUE
     local init_file_section_variable_value_list=(
-            "${ka9q_conf_file_path}  rx888   gain       ${rx888_rf_gain}"    ### Default is to remark out any active gain = <INTEGER> lines so that RF AGC will be enabled, but that can be overridden
-            "${ka9q_conf_file_path}  rx888   description 63"    ### avahi DNS names can be at most 63 characters and can't include '/' and other special chars, so error out if that isn't the case
             "${ka9q_conf_file_path}  WSPR    agc          0"
             "${ka9q_conf_file_path}  WSPR    gain         0"
             "${ka9q_conf_file_path}  WSPR    low       1300"
             "${ka9q_conf_file_path}  WSPR    high      1700"
             "${ka9q_conf_file_path}  WSPR    encoding float"
-            "${ka9q_conf_file_path}  WWV-IQ  disable     no"
+        )
+    if [[ ${radiod_is_rx888} == "yes" ]]; then
+        init_file_section_variable_value_list+=(
+            "${ka9q_conf_file_path}  rx888   gain       ${rx888_rf_gain}"    ### Default is to remark out any active gain = <INTEGER> lines so that RF AGC will be enabled, but that can be overridden
+            "${ka9q_conf_file_path}  rx888   description 63"    ### avahi DNS names can be at most 63 characters and can't include '/' and other special chars, so error out if that isn't the case
+        )
+    fi
+
+    ### [WWV-IQ]: WD used to force 'disable = no' on every start and every 'wds', so a site that turned off WWV IQ
+    ### recording found it back on minutes later (KD2OM, 2026-12-04).  Those wideband IQ channels are among the most
+    ### expensive radiod runs.  Now WD turns the group on only when a WSPR_SCHEDULE job records its stream, and otherwise
+    ### leaves 'disable' as the site set it.  A conf with no [WWV-IQ] section at all is left alone unless a job needs it.
+    local wwv_conf_text wwv_stream
+    wwv_conf_text=$( wd_radiod_conf_text "${ka9q_conf_file_path}" )
+    [[ -z ${wwv_conf_text} && -f ${KA9Q_TEMPLATE_FILE} ]] && wwv_conf_text=$( cat "${KA9Q_TEMPLATE_FILE}" )   ### about to be created from it
+    if grep -qiE '^[[:space:]]*\[.*WWV-IQ\][[:space:]]*$' <<< "${wwv_conf_text}"; then
+        wwv_stream=$( wd_radiod_conf_value WWV-IQ data <<< "${wwv_conf_text}" )
+        init_file_section_variable_value_list+=(
             "${ka9q_conf_file_path}  WWV-IQ  agc          0"
             "${ka9q_conf_file_path}  WWV-IQ  gain         0"
             "${ka9q_conf_file_path}  WWV-IQ  encoding float"
         )
+        if wd_schedule_uses_stream "${wwv_stream:-wwv-iq.local}" ; then
+            init_file_section_variable_value_list+=("${ka9q_conf_file_path}  WWV-IQ  disable     no")
+        else
+            wd_logger 2 "No WSPR_SCHEDULE job records ${wwv_stream:-wwv-iq.local}, so [WWV-IQ] 'disable' is left as the site set it"
+        fi
+    elif wd_schedule_uses_stream "wwv-iq.local" ; then
+        wd_logger 1 "ERROR: WSPR_SCHEDULE records wwv-iq.local, but ${ka9q_conf_file_path} has no [WWV-IQ] section, so those jobs will get no data"
+    fi
 
     ### [FT8] and [FT4]: for WSJT-X's jt9 (WD_FT_DECODER="jt9", wd_ft_jt9_ready()) as [WSPR]: 32-bit float, unscaled, no AGC.
     ### radiod's usb preset otherwise runs them 16-bit with its AGC on, hot (KJ6MKI: -17 dBFS, its gain moving up to 20 dB in
@@ -1504,7 +1594,9 @@ function build_ka9q_radio() {
     ### lower-case "yes", so "YES" failed it and WD would have rewritten his conf to 129600000 the moment it
     ### managed that radiod -- taking fft from 0.54 to 2.75 Gcycle/s on a box whose owner had just shut it
     ### down for running over 70 C.  A config value's capitalisation must never decide that.
-    if [[ "${RX888_64_MSPS:-no}" =~ ^[Yy] ]]; then
+    if [[ ${radiod_is_rx888} != "yes" ]]; then
+        :                                          ### not an RX888: its sample rate is the site's to choose
+    elif [[ "${RX888_64_MSPS:-no}" =~ ^[Yy] ]]; then
         init_file_section_variable_value_list+=("${ka9q_conf_file_path}  rx888   samprate     64800000")
     else
         ### The default is to run the RX888 at 129.6 Msps
@@ -1514,7 +1606,7 @@ function build_ka9q_radio() {
     ### [global] fft-threads: RADIOD_FFT_THREADS from wsprdaemon.conf if set; else 2 at 129.6 Msps on a CPU in
     ### WD_SLOW_FFT_CPU_MODELS (radiod-pin-threads.sh puts the two on different cores); else radiod's own setting stays.
     local radiod_fft_threads=${RADIOD_FFT_THREADS-}
-    if [[ -z ${radiod_fft_threads} && ! "${RX888_64_MSPS:-no}" =~ ^[Yy] ]] && wd_cpu_model_in "${WD_SLOW_FFT_CPU_MODELS}"; then
+    if [[ -z ${radiod_fft_threads} && ${radiod_is_rx888} == "yes" && ! "${RX888_64_MSPS:-no}" =~ ^[Yy] ]] && wd_cpu_model_in "${WD_SLOW_FFT_CPU_MODELS}"; then
         radiod_fft_threads=2
     fi
     if [[ -n ${radiod_fft_threads} ]]; then
@@ -1606,7 +1698,7 @@ function build_ka9q_radio() {
     ### rof3240000 is the forward transform radiod runs at 129.6 Msps, and it is the one that takes hours to plan.
     ### A 64.8 Msps site runs rof1620000 instead and should not pay for the big one.
     local fft_129_Msps=""
-    if [[ ! "${RX888_64_MSPS:-no}" =~ ^[Yy] ]]; then      ### same case-insensitive test; "YES" here cost hours of needless wisdom computation
+    if [[ ${radiod_is_rx888} == "yes" && ! "${RX888_64_MSPS:-no}" =~ ^[Yy] ]]; then      ### same case-insensitive test; "YES" here cost hours of needless wisdom computation.  Only an RX888 runs it at all
         fft_129_Msps="rof3240000"
     fi
     local wisdom_spec_list="cif55 cif100 cif175 cif220 cif300 cif350 cif400 cif420 cif512 cif600 cif825 cif1650 cif2048 cif2080 cif2400 cif3250 cif4095 cif4875 cif8125 cob15 cob45 cob55 cob85 cob100 cob160 cob175 cob200 cob205 cob220 cob300 cob320 cob350 cob400 cob405 cob420 cob480 cob512 cob600 cob800 cob810 cob825 cob960 cob1200 cob1600 cob1620 cob1650 cob1920 cob2048 cob2080 cob2400 cob3200 cob3240 cob3250 cob4095 cob4800 cob4860 cob4875 cob6930 cob8100 cob8125 cob9600 cob16200 cob32400 cob40500 cob81000 cob162000 cof512 cof1625 cof1638 cof1650 cof1664 cof1680 cof1750 cof1760 cof2000 cof2048 cof2200 rof3240 rof6480 rof8100 rof12960 rof16200 rof25920 rof32400 rof64800 rof129600 rof162000 rof259200 rof324000 rof1620000"
@@ -1777,15 +1869,20 @@ EOF
         esac
     fi
 
-    if ! lsusb -d ${RX888_USB_VENDOR_ID}:${RX888_PROGRAMMED_PRODUCT_ID} > /dev/null 2>&1 ; then
+    ### Only an RX888 site needs an RX888 on the bus.  This check used to run everywhere, so a host whose radiod drives an
+    ### Airspy HF+ (or any other front end ka9q-radio supports) was told "can't find a RX888 MkII" and WD exited (KD2OM).
+    if [[ ${radiod_is_rx888} != "yes" ]]; then
+        wd_logger 2 "radiod@${ka9q_conf_name} drives a '${radiod_hardware}', so WD does not look for an RX888 on the USB bus"
+    elif ! lsusb -d ${RX888_USB_VENDOR_ID}:${RX888_PROGRAMMED_PRODUCT_ID} > /dev/null 2>&1 ; then
         if lsusb -d ${RX888_USB_VENDOR_ID}:${RX888_UNPROGRAMMED_PRODUCT_ID} > /dev/null 2>&1 ; then
             wd_logger 1 "KA9Q-radio software is installed and configured and a RX888 MkII is attached to a USB port, but it is still in FX3 bootloader mode (USB ID ${RX888_USB_VENDOR_ID}:${RX888_UNPROGRAMMED_PRODUCT_ID}), so radiod can't use it. Check 'sudo journalctl -u rx888_boot.service'"
         else
             wd_logger 1 "KA9Q-radio software is installed and configured, but can't find a RX888 MkII attached to a USB port!"
         fi
         exit 1
+    else
+        wd_logger 2 "Found a programmed RX888 MkII attached to a USB port."
     fi
-    wd_logger 2 "Found a programmed RX888 MkII attached to a USB port."
 
     ### Every radiod this host must run: the KA9Q_CONF_NAME instance plus one per local RX888 that a RECEIVER_LIST stream comes from
     ### (wd_local_radiod_instances in wd-usb-power.sh).  Only the KA9Q_CONF_NAME one used to be started here, so at KX4AZ-T a 'wdz'
@@ -1832,8 +1929,12 @@ EOF
         fi
         ### A radiod whose conf names an RX888 serial that is not on the USB bus exits 66 at once; starting it anyway
         ### only produces a restart loop and blocks here.  Say what is missing and move on to the other radios.
-        local _want _have
-        _want=$( awk -F= '/^[[:space:]]*serial[[:space:]]*=/{v=$2; sub(/^[[:space:]]+/,"",v); sub(/[[:space:]#].*$/,"",v); print toupper(v); exit}' "${KA9Q_RADIOD_CONF_DIR}/radiod@${radiod_instance}.conf" 2>/dev/null )
+        local _want="" _have _instance_hw _instance_is_rx888="yes"
+        _instance_hw=$( wd_radiod_hardware_type "${KA9Q_RADIOD_CONF_DIR}/radiod@${radiod_instance}.conf" )
+        [[ -n ${_instance_hw} && ${_instance_hw} != "rx888" ]] && _instance_is_rx888="no"
+        ### The RX888 serial checks and USB recovery below are for RX888s only: an Airspy HF+ conf may carry its own
+        ### 'serial =', which is not an RX888 serial and would never be found among them.
+        [[ ${_instance_is_rx888} == "yes" ]] && _want=$( awk -F= '/^[[:space:]]*serial[[:space:]]*=/{v=$2; sub(/^[[:space:]]+/,"",v); sub(/[[:space:]#].*$/,"",v); print toupper(v); exit}' "${KA9Q_RADIOD_CONF_DIR}/radiod@${radiod_instance}.conf" 2>/dev/null )
         if [[ -n ${_want} && ${_want} != FILL_IN* ]]; then
             _have=$( wd_rx888_serials_present )
             if [[ " ${_have} " != *" ${_want} "* ]]; then
@@ -1865,7 +1966,7 @@ EOF
             ### samples, so radiod exits with "No rx888 data" and aborts in libusb, which systemd reports here as a core
             ### dump.  Re-enumerating the device clears that; radiod's own libusb_reset_device() does not.  One attempt,
             ### throttled inside wd_usb_power_recover_wedged_rx888, before reporting the failure (N6GN3, 2026-09-14).
-            if wd_usb_power_radiod_is_wedged "${radiod_instance}" \
+            if [[ ${_instance_is_rx888} == "yes" ]] && wd_usb_power_radiod_is_wedged "${radiod_instance}" \
                 && wd_usb_power_recover_wedged_rx888 "${radiod_instance}" "${_want}" ; then
                 wd_logger 1 "WARNING: radiod@${radiod_instance} would not start until WD re-enumerated its RX888${_want:+ ${_want}}; it is running now"
             else

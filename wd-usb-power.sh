@@ -789,6 +789,11 @@ function wd_usb_power_check()
         inst=${conf##*/radiod@}; inst=${inst%.conf}
         systemctl is-active --quiet "radiod@${inst}" 2>/dev/null && continue
         systemctl is-enabled --quiet "radiod@${inst}" 2>/dev/null || continue     ### never bring up a receiver the site chose to leave stopped
+        ### This watchdog knows RX888s only: an Airspy HF+ radiod's 'serial =' is not an RX888 serial, so leave it to systemd
+        if declare -F wd_radiod_hardware_type > /dev/null ; then
+            local hw; hw=$( wd_radiod_hardware_type "${conf}" )
+            [[ -n ${hw} && ${hw} != "rx888" ]] && continue
+        fi
         serial=$( wd_usb_power_serial_of_instance "${inst}" )
         ### The radio IS on the bus.  The commonest way for a present radio to keep radiod down is the wedge described at the top
         ### of this file, which uhubctl can not reach on a root-hub host, so that is recovered first.  Any other enabled radiod
