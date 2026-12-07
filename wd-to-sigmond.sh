@@ -1175,8 +1175,12 @@ cmd_post() {
         warn "uploads NOT released: a gateway refuses the login (above).  While held, sigmond keeps WSPR spots 24 h but"
         warn "FT8 only 1 h: get the accounts made, re-test with '$0 verify' (one login per gateway), then: smd sink upload"
         hold_uploads_if_released
-    elif confirm "Release this station's uploads now (smd sink upload)?"; then run "${SMD}" sink upload
-    else warn "uploads still held: run 'smd sink upload'"; fi
+    else
+        ### no prompt: this station uploaded under WD and the gateways just accepted its login, so release.
+        ### A y/N here answered "no" whenever post ran without a terminal, leaving uploads held (N6GN5 2026-12-07).
+        log "WD gateways accept the login: releasing this station's uploads"
+        run "${SMD}" sink upload || warn "smd sink upload failed: uploads still held; run 'smd sink upload'"
+    fi
 
     log "## status"
     "${SMD}" status 2>&1 | strip_ansi | grep -E '✓|✗|⚠' | tee -a "${LOG}"

@@ -68,7 +68,7 @@ gets a warning instead: set it with `smd config edit radiod`.
 9. **Upload routing.** See [Uploads](#uploads-wd-servers-only).
 10. **PSWS / GRAPE.** See [PSWS / GRAPE](#psws--grape).
 11. **hs-uploader's keys.** hs-uploader runs as `hsupload`; any key it names that `hsupload` cannot read is chowned to it (VK5ARG: `id_ed25519` was left `wsprdaemon`-owned, mode 600).
-12. **Releases uploads** (`smd sink upload`) after a prompt, **only if gw1 and gw2 accept the uploader's SFTP login** (see [The WD gateway SFTP account](#the-wd-gateway-sftp-account)); then prints `smd status`.
+12. **Releases uploads** (`smd sink upload`) without asking, **but only if gw1 and gw2 accept the uploader's SFTP login** (see [The WD gateway SFTP account](#the-wd-gateway-sftp-account)); then prints `smd status`.
 
 ## Station radiod channels
 
