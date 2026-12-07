@@ -881,6 +881,11 @@ cmd_prep() {
     local f leg=/etc/radio.legacy-wd
     run sudo -n install -d -m 2775 "${leg}"
     for f in /etc/radio/radiod@*.conf /etc/radio/radiod@*.conf.d; do run sudo -n mv "${f}" "${leg}/"; done
+    ### WD's radiod logged its FFTW misses to fft.log against WD's own (often old, half-size) wisdom. Sigmond reads
+    ### that log as misses of the wisdom it installs, and on N6GN5 (2026-12-07) a three-month-old log helped send
+    ### bring-up into a full multi-hour replan instead of using the bundled wisdom. Sigmond's radiod writes its own.
+    local fl=/var/lib/ka9q-radio/fft.log
+    [[ -s ${fl} ]] && run sudo -n mv "${fl}" "${fl}.wd-era-$(date -u +%Y%m%dT%H%M%SZ)"
     ### sigmond 1256c4e+ treats a radiod@ instance with no conf as orphaned and never starts it from start/bringup,
     ### but its ka9q-radio install path still re-enables it: on N6GN4 (2026-12-06) every `smd install` turned
     ### radiod@rx888-wsprdaemon back on, it crash-looped on exit 78 (1,300+ restarts) and tripped bringup's
