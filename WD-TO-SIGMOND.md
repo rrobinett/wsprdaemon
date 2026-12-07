@@ -46,6 +46,15 @@ Typical run:
 `install` options: `--profile NAME` (default `wd`), `--reporter ID`, `--grid LOCATOR`,
 `--callsign CALL`, `--yes`. Global options: `--bundle DIR`, `--dry-run`, `--yes`.
 
+`install` never asks questions. It reads the reporter ID, grid and callsign from `wsprdaemon.conf`,
+and always runs `smd bringup --non-interactive`. Before 2026-12-07, an `install` started from a
+terminal stopped at Sigmond's radiod interview ("Instance id ... [n6gn5]:"), and the prompt sat behind
+`tee`, so it looked like a hang (N6GN5). The radiod instance takes Sigmond's default, the short
+hostname. The antenna description that WD's radiod advertised (for example "N6GN4 6m SA, 4m AGL")
+is copied into Sigmond's radiod conf, and radiod is restarted. WD's stock text ("rx888 wsprdaemon")
+is not copied. A description with quotes, or a station with more than one radiod on either side,
+gets a warning instead: set it with `smd config edit radiod`.
+
 ## What `post` fixes, in order
 
 1. **Checkout ownership.** git refuses to fetch or pull a checkout with mixed ownership. Root-owned checkouts under `/opt/git/sigmond` go to `sigmond`, and stray files in each `.git` go to the checkout's owner.

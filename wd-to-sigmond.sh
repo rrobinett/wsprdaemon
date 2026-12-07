@@ -382,6 +382,37 @@ sigmond_radiod_instances() {   ### instances sigmond configured (a regular radio
 section_present() {   ### $1 = conf file, $2 = section name
     grep -qiE "^[[:space:]]*\[[[:space:]]*$(printf '%s' "$2" | sed 's/[][\.*^$/]/\\&/g')[[:space:]]*\]" "$1"
 }
+legacy_radiod_description() {   ### $1 = WD instance; prints the description its legacy conf advertised, "" if none or WD's stock text
+    local d; d=$(legacy_radiod_text "${LEGACY_RADIO}" | awk -v i="$1" '
+        /^#@instance / { on=($2==i); next }
+        on && /^[[:space:]]*description[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/,""); sub(/[[:space:]]+#.*$/,""); gsub(/^"|"$/,""); print; exit }')
+    case ${d,,} in ""|rx888|"rx888 wsprdaemon"|*"set callsign"*) return ;; esac   ### WD/ka9q template placeholders
+    printf '%s\n' "${d}"
+}
+fix_radiod_description() {   ### install: give sigmond's radiod the antenna description the station's WD radiod advertised
+    [[ -d ${LEGACY_RADIO} ]] || return 0
+    local -a old new; mapfile -t old < <(legacy_radiod_text "${LEGACY_RADIO}" | sed -n 's/^#@instance //p')
+    mapfile -t new < <(sigmond_radiod_instances)
+    local inst target desc conf cur
+    for inst in "${old[@]}"; do
+        desc=$(legacy_radiod_description "${inst}"); [[ -n ${desc} ]] || continue
+        [[ ${desc} == *[\"\\]* ]] && { warn "radiod description '${desc}' (WD ${inst}) has quotes or backslashes: set it by hand with smd config edit radiod"; continue; }
+        target=""
+        if [[ -f /etc/radio/radiod@${inst}.conf ]]; then target=${inst}
+        elif [[ ${#old[@]} == 1 && ${#new[@]} == 1 ]]; then target=${new[0]}; fi
+        [[ -n ${target} ]] || { warn "radiod description '${desc}' (WD ${inst}): cannot tell which sigmond radiod gets it; set it with smd config edit radiod"; continue; }
+        conf=/etc/radio/radiod@${target}.conf
+        cur=$(awk '/^[[:space:]]*description[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/,""); sub(/[[:space:]]+#.*$/,""); gsub(/^"|"$/,""); print; exit }' "${conf}")
+        [[ ${cur} == "${desc}" ]] && { ok "radiod@${target} description is already '${desc}'"; continue; }
+        grep -qE '^[[:space:]]*description[[:space:]]*=' "${conf}" || { warn "${conf} has no description line: set '${desc}' with smd config edit radiod"; continue; }
+        log "+ radiod@${target} description '${cur}' -> '${desc}' (from WD's radiod@${inst})"
+        [[ ${DRY_RUN} == yes ]] && continue
+        sudo -n cp -p "${conf}" "${conf}.wd-to-sigmond-$(date -u +%Y%m%dT%H%M%SZ)"
+        local esc=${desc//&/\\&}; esc=${esc//|/\\|}
+        sudo -n sed -i -E "0,/^[[:space:]]*description[[:space:]]*=/s|^([[:space:]]*description[[:space:]]*=[[:space:]]*)\"?[^\"#]*\"?|\\1\"${esc}\" |" "${conf}"
+        run sudo -n systemctl restart "radiod@${target}.service" || bad "radiod@${target} did not restart after the description change (backup beside the conf)"
+    done
+}
 report_custom_channels() {   ### $1 = dir with the WD radiod conf(s); check's preview
     local v inst name why n=0
     while read -r v inst name why; do
@@ -919,13 +950,17 @@ cmd_install() {
         log "sigmond already cloned; leaving it as is"
     fi
     ### bring-up runs in a new group context: install.sh just added us to the sigmond group
-    local args=(bringup "${PROFILE}" --reporter "${REPORTER}" --grid "${GRID}" --callsign "${CALLSIGN}" --skip-hardware-check)
-    [[ ${YES} == yes ]] && args+=(--non-interactive)
+    ### always --non-interactive: this is a working station, so everything bring-up would ask is already known.
+    ### Without it bring-up interviews for the radiod instance id and antenna whenever stdin is a terminal, and
+    ### the prompt sits behind `tee` looking like a hang (N6GN5 2026-12-07). The antenna description WD's radiod
+    ### advertised is carried over just below.
+    local args=(bringup "${PROFILE}" --reporter "${REPORTER}" --grid "${GRID}" --callsign "${CALLSIGN}" --skip-hardware-check --non-interactive)
     [[ ${DRY_RUN} == yes ]] && args+=(--dry-run)
     log "+ SIGMOND_NO_RAC=1 smd ${args[*]}   (can take up to an hour: radiod plans its FFTs first)"
     sg sigmond -c "SIGMOND_NO_RAC=1 ${SMD} $(printf '%q ' "${args[@]}")" 2>&1 | tee -a "${LOG}"
     local rc=${PIPESTATUS[0]}
     [[ ${rc} == 0 ]] || die "smd bringup exited ${rc}: read ${LOG}; rerun is safe (bring-up is idempotent)"
+    fix_radiod_description
     ### never --with-optional for a conversion; add GRAPE timing only where WD recorded WWV
     if wd_recorded_wwv; then
         log "wsprdaemon.conf recorded WWV: adding hf-timestd"
