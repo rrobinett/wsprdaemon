@@ -130,8 +130,27 @@ wd_conf_value() {  ### $1 = variable name in wsprdaemon.conf (simple NAME="value
     ### the last literal value: a template line such as REPORTER_GRID="${REPORTER_GRID-<NOT_DEFINED>}" (WWV-2) is not one
     sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -v '^\$' | tail -1
 }
-wd_reporter_id() {   ### REPORTER_ID, else WSPRNET_REPORTER_ID (the name most confs use)
-    local r; r=$(wd_conf_value REPORTER_ID); [[ -n ${r} ]] || r=$(wd_conf_value WSPRNET_REPORTER_ID); echo "${r}"
+wd_receiver_field() {   ### $1 = 3 (reporter) or 4 (grid) of the first uncommented RECEIVER_LIST entry, preferring a KA9Q_ receiver
+    ### Many confs set neither REPORTER_ID nor REPORTER_GRID: the call and grid live only in RECEIVER_LIST
+    ### (N6GN4, 2026-12-06: "KA9Q_4  n4-wspr-pcm.local  N6GN4  DN70ll  NULL").
+    awk -v f="$1" '
+        /^[[:space:]]*(declare[[:space:]]+)?RECEIVER_LIST=\(/ { inlist=1; next }
+        inlist && /^[[:space:]]*\)/ { exit }
+        inlist && /^[[:space:]]*"/ {
+            line=$0; sub(/^[[:space:]]*"/, "", line); sub(/".*/, "", line)
+            n=split(line, a, /[[:space:]]+/)
+            if (n < 4) next
+            if (first == "") first=a[f]
+            if (a[1] ~ /^KA9Q_/ && ka9q == "") ka9q=a[f]
+        }
+        END { print (ka9q != "" ? ka9q : first) }' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null
+}
+wd_reporter_id() {   ### REPORTER_ID, else WSPRNET_REPORTER_ID (the name most confs use), else the RECEIVER_LIST call
+    local r; r=$(wd_conf_value REPORTER_ID); [[ -n ${r} ]] || r=$(wd_conf_value WSPRNET_REPORTER_ID)
+    [[ -n ${r} ]] || r=$(wd_receiver_field 3); echo "${r}"
+}
+wd_reporter_grid() {   ### REPORTER_GRID, else the RECEIVER_LIST grid
+    local g; g=$(wd_conf_value REPORTER_GRID); [[ -n ${g} ]] || g=$(wd_receiver_field 4); echo "${g}"
 }
 
 wd_recorded_wwv() {   ### an uncommented WWV/WWVB band in any WSPR_SCHEDULE line
@@ -667,7 +686,7 @@ cmd_check() {
 
     [[ -f ${WD_HOME}/wsprdaemon.conf ]] && ok "wsprdaemon.conf at ${WD_HOME}" || bad "no ${WD_HOME}/wsprdaemon.conf"
     local rid grid
-    rid=$(wd_reporter_id); grid=$(wd_conf_value REPORTER_GRID)
+    rid=$(wd_reporter_id); grid=$(wd_reporter_grid)
     log "reporter from wsprdaemon.conf: '${rid:-?}' grid '${grid:-?}' (override with install --reporter/--grid)"
 
     local rx; rx=$(lsusb | grep -cE '04b4:00f[13]')
@@ -874,7 +893,7 @@ cmd_prep() {
 cmd_install() {
     need_bundle; need_marker PREPPED; LOG=${BUNDLE}/install.log
     REPORTER=${REPORTER:-$(wd_reporter_id)}
-    GRID=${GRID:-$(wd_conf_value REPORTER_GRID)}
+    GRID=${GRID:-$(wd_reporter_grid)}
     CALLSIGN=${CALLSIGN:-$(echo "${REPORTER}" | sed 's|[/-].*||')}
     [[ -n ${REPORTER} && -n ${GRID} ]] || die "reporter/grid unknown: pass --reporter and --grid"
     log "### install — sigmond for reporter ${REPORTER}, grid ${GRID}, callsign ${CALLSIGN}, profile ${PROFILE}"
