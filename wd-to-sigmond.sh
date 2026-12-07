@@ -326,6 +326,7 @@ hold_uploads_if_released() {   ### a released sink keeps the uploader failing lo
 ### So: carry every enabled section sigmond does not replace into the new radiod@<inst>.conf, and flag stranded
 ### conf.d fragments.
 declare -r LEGACY_RADIO=/etc/radio.legacy-wd
+declare -r MASKED_LEGACY=masked-legacy-radiod.txt    ### in the bundle: the legacy radiod@ units prep masked
 legacy_radiod_text() {   ### $1 = dir holding radiod@<inst>.conf[.d]; prints "#@instance <inst>" then that instance's text, as radiod reads it
     local dir=$1 f inst seen=""
     for f in "${dir}"/radiod@*.conf "${dir}"/radiod@*.conf.d; do
@@ -849,8 +850,20 @@ cmd_prep() {
     local f leg=/etc/radio.legacy-wd
     run sudo -n install -d -m 2775 "${leg}"
     for f in /etc/radio/radiod@*.conf /etc/radio/radiod@*.conf.d; do run sudo -n mv "${f}" "${leg}/"; done
-    ### sigmond 1256c4e+ treats a radiod@ instance with no conf as orphaned and never enables or starts it
-    local u
+    ### sigmond 1256c4e+ treats a radiod@ instance with no conf as orphaned and never starts it from start/bringup,
+    ### but its ka9q-radio install path still re-enables it: on N6GN4 (2026-12-06) every `smd install` turned
+    ### radiod@rx888-wsprdaemon back on, it crash-looped on exit 78 (1,300+ restarts) and tripped bringup's
+    ### upload-hold check.  Disabled is not enough: mask each legacy instance; restore unmasks them.
+    local u inst reporter; reporter=$(wd_reporter_id)
+    for f in "${leg}"/radiod@*.conf; do
+        [[ -e ${f} ]] || continue
+        inst=$(basename "${f}" .conf); inst=${inst#radiod@}
+        [[ ${inst} == "${reporter}" ]] && { log "radiod@${inst} is also sigmond's instance name: not masked"; continue; }
+        u=radiod@${inst}.service
+        [[ $(systemctl is-enabled "${u}" 2>&1) == masked ]] || run sudo -n systemctl mask "${u}"
+        grep -qxF "${u}" "${BUNDLE}/${MASKED_LEGACY}" 2>/dev/null || echo "${u}" >> "${BUNDLE}/${MASKED_LEGACY}"
+    done
+    [[ -s ${BUNDLE}/${MASKED_LEGACY} ]] && log "masked (restore unmasks): $(echo $(cat "${BUNDLE}/${MASKED_LEGACY}"))"
 
     log "## 2. stop + disable the wd-* tuning oneshots, then undo what they applied"
     for u in wd-cpu-freq wd-resctrl wd-irq-affinity; do
@@ -1031,7 +1044,8 @@ fix_kernel_isolation() {
 }
 
 fix_cpu_freq() {
-    ### replaces the wd-cpu-freq clocks prep removed: radiod's cores pinned min==max, the rest capped (powersave).
+    ### replaces the wd-cpu-freq clocks prep removed: radiod's cores held at their cap (min==max, or the
+    ### performance governor), the rest capped (powersave).
     ### On amd-pstate active the cap floors at the nominal clock (KJ6MKI: 1.4 GHz asked, ~2.42 GHz real).
     log "## CPU clocks: smd admin diag cpu-freq --apply (smd-cpu-freq.service re-applies at every boot)"
     run "${SMD}" admin diag cpu-freq --apply
@@ -1151,19 +1165,39 @@ cmd_verify() {
     local isol nohz rcu
     isol=$(cat /sys/devices/system/cpu/isolated); nohz=$(cat /sys/devices/system/cpu/nohz_full 2>/dev/null)
     rcu=$(grep -o 'rcu_nocbs=[^ ]*' /proc/cmdline | cut -d= -f2)
-    [[ ${isol} == "${rcpus}" ]] && ok "isolcpus=${isol}" || bad "isolated '${isol}' != radiod CPUs '${rcpus}'"
-    [[ ${nohz} == "${rcpus}" ]] && ok "nohz_full=${nohz} (FFT core has no tick)" || bad "nohz_full '${nohz}' != '${rcpus}'"
-    [[ ${rcu} == "${rcpus}" ]] && ok "rcu_nocbs=${rcu}" || bad "rcu_nocbs '${rcu}' != '${rcpus}'"
+    ### sigmond isolates radiod's whole cache partition, not just radiod's own CPUs: on a 5500U (two 3-core CCXs)
+    ### radiod runs on 10-11 but smd isolates 6-11 so nothing else shares its L3 (N6GN4, 2026-12-07).  The test is
+    ### "the running kernel matches what smd staged, and radiod's CPUs are inside it".
+    local want missing
+    want=$(grep -o 'isolcpus=[^ "]*' "${GRUB_ISOLATION}" 2>/dev/null | cut -d= -f2)
+    missing=$(comm -23 <(expand_cpus "${rcpus}" | sort) <(expand_cpus "${isol}" | sort) | collapse_cpus)
+    [[ -n ${isol} && -z ${missing} ]] && ok "isolcpus=${isol} covers radiod CPUs ${rcpus}" || bad "isolated '${isol}' leaves radiod CPUs '${missing}' unisolated"
+    if [[ -n ${want} ]]; then
+        [[ ${isol} == "${want}" ]] && ok "running isolation matches smd's ${GRUB_ISOLATION}" || bad "isolated '${isol}' != staged '${want}' (reboot pending?)"
+    else
+        bad "no isolcpus staged in ${GRUB_ISOLATION}"
+    fi
+    [[ ${nohz} == "${isol}" ]] && ok "nohz_full=${nohz} (FFT core has no tick)" || bad "nohz_full '${nohz}' != isolated '${isol}'"
+    [[ ${rcu} == "${isol}" ]] && ok "rcu_nocbs=${rcu}" || bad "rcu_nocbs '${rcu}' != isolated '${isol}'"
     local pid1; pid1=$(awk '/^Cpus_allowed_list/{print $2}' /proc/1/status)
     [[ ${pid1} == "${other}" ]] && ok "PID 1 on ${pid1}" || bad "PID 1 on ${pid1}, want ${other}"
 
-    ### clocks: smd-cpu-freq pins radiod's cores min==max; a radiod core still floating means the policy is off
+    ### clocks: smd's policy holds radiod's cores at their cap, either min==max or (sigmond v3.96, smd-cpu-governor)
+    ### the performance governor with min left at the floor; amd-pstate-epp + performance runs the core at its max.
+    ### On a nohz_full core scaling_cur_freq and /proc/cpuinfo go stale (N6GN4 read 400 MHz; perf counted 3.17 GHz),
+    ### so judge the policy, not the reading.  smd's own diag is the authority on whether every CPU matches it.
     systemctl is-enabled -q smd-cpu-freq.service 2>/dev/null && ok "smd-cpu-freq.service enabled" || bad "smd-cpu-freq.service not enabled"
-    local c fmin fmax
+    local c d fmin fmax gov
     for c in $(expand_cpus "${rcpus}"); do
-        fmin=$(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_min_freq 2>/dev/null); fmax=$(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_max_freq 2>/dev/null)
-        [[ -n ${fmin} && ${fmin} == "${fmax}" ]] && ok "cpu${c} pinned at ${fmax} kHz" || bad "cpu${c} not pinned: min ${fmin:-?} max ${fmax:-?} kHz"
+        d=/sys/devices/system/cpu/cpu${c}/cpufreq
+        fmin=$(cat "${d}/scaling_min_freq" 2>/dev/null); fmax=$(cat "${d}/scaling_max_freq" 2>/dev/null); gov=$(cat "${d}/scaling_governor" 2>/dev/null)
+        if [[ -n ${fmin} && ${fmin} == "${fmax}" ]]; then ok "cpu${c} pinned at ${fmax} kHz"
+        elif [[ ${gov} == performance ]]; then ok "cpu${c} performance governor, max ${fmax} kHz"
+        else bad "cpu${c} floats: governor ${gov:-?} min ${fmin:-?} max ${fmax:-?} kHz"
+        fi
     done
+    "${SMD}" admin diag cpu-freq 2>&1 | strip_ansi | grep -q 'All CPUs match policy' && ok "smd cpu-freq: all CPUs match policy" \
+        || bad "smd cpu-freq: CPUs do not match policy (smd admin diag cpu-freq --apply)"
 
     ### IRQs: nothing movable on radiod's cores except the kernel-managed per-CPU queues
     systemctl is-active -q irqbalance 2>/dev/null && bad "irqbalance running" || ok "irqbalance not running"
@@ -1254,6 +1288,8 @@ cmd_restore() {
     if [[ ${check} == yes ]]; then
         log "sigmond-side units that restore would stop:"; echo "${sig}" | sort -u | grep . | sed 's/^/    /'
         [[ -n ${legacy_rac} ]] && log "WD tunnel(s) '$0 rac' retired, which restore re-enables first: $(echo ${legacy_rac})"
+        local m; m=$(systemctl list-unit-files --no-legend --state=masked 'radiod@*' 'ka9q-radio@*' 2>/dev/null | awk '{print $1}')
+        [[ -n ${m} ]] && log "masked legacy radiod unit(s) restore unmasks: $(echo ${m})"
         [[ -n $(sigmond_rac_units) ]] && log "sigmond tunnel(s) left running: $(echo $(sigmond_rac_units))"
         local t
         for t in etc-radio etc-systemd-system usr-local; do
@@ -1291,6 +1327,11 @@ cmd_restore() {
     else
         log "the bundle had no /usr/local/sbin/radiod (a packaged radiod, e.g. /usr/sbin/radiod): not compared"
     fi
+    ### prep masked the legacy radiod@ units (sigmond's install re-enables conf-less ones); a bundle made before
+    ### that, or a hand-masked unit (N6GN4), has no list: unmask every WD radiod unit the bundle recorded as masked now
+    for u in $( { cat "${BUNDLE}/${MASKED_LEGACY}" 2>/dev/null; awk '{print $1}' "${BUNDLE}/unit-state.txt" | grep -E "${RADIOD_UNIT_RE}"; } | sort -u); do
+        [[ $(systemctl is-enabled "${u}" 2>&1) == masked ]] && run sudo -n systemctl unmask "${u}"
+    done
     run sudo -n systemctl daemon-reload; run sudo -n udevadm control --reload-rules; run sudo -n update-grub
     for u in $(awk '$2=="enabled=enabled"{print $1}' "${BUNDLE}/unit-state.txt"); do run sudo -n systemctl enable "${u}"; done
     for u in $(cat "${BUNDLE}/legacy-order.txt"); do

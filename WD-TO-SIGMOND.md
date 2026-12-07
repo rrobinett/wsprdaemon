@@ -22,13 +22,13 @@ own tunnel has been set up and works, `rac` retires the WD tunnel (see
 | `check` | Read-only. Is this station a candidate, and what will not carry over (MERG_ receivers, WWV/GRAPE, missing python3.11-dev), and lists the station's own radiod channels that `post` will carry over. Warns about station scripts that still poll radiod as `hf.local` (see [Station scripts that use hf.local](#station-scripts-that-use-hflocal)). Finds the RAC tunnel in either form, `wd-remote-access@gw*` or the legacy `wd-remote-access.service`. |
 | `bundle` | Captures the revert bundle under `~/wd-to-sigmond/bundle-*`. Read-only for the running stack. |
 | `handover` | Stops and disables the WsprDaemon stack, which frees the RX888. |
-| `prep` | Moves legacy radiod confs out of Sigmond's way, removes WD's host tuning (wd-cpu-freq, wd-resctrl, wd-irq-affinity) and resets the CPU clock limits to the hardware range, handles WD's systemd manager CPUAffinity, and installs python3.11-dev on Ubuntu 22.04. |
+| `prep` | Moves legacy radiod confs out of Sigmond's way and masks their `radiod@` units (Sigmond's install would otherwise re-enable them), removes WD's host tuning (wd-cpu-freq, wd-resctrl, wd-irq-affinity) and resets the CPU clock limits to the hardware range, handles WD's systemd manager CPUAffinity, and installs python3.11-dev on Ubuntu 22.04. |
 | `install` | Clones and installs Sigmond, then `smd bringup wd`. If wsprdaemon.conf recorded WWV, it also installs hamsci-physics and hf-timestd (see [PSWS / GRAPE](#psws--grape)). |
 | `post` | The fixes KJ6MKI needed after bring-up (listed below). Stages kernel isolation. Carries the station's own radiod channels into Sigmond's radiod conf. |
 | `reboot` | Reboots to activate isolcpus, nohz_full and rcu_nocbs. |
 | `verify` | After the reboot: isolation, IRQs, CPU clocks, RX888 at 5 Gbps, services, decoders, spots, GRAPE, the station's own radiod channels and any ignored `conf.d` fragment, hs-uploader's key ownership, the RAC login the gateway dashboard shows (and a warning while two tunnels run), station scripts still naming `hf.local`, the WD gateway SFTP login and the PSWS key. |
 | `rac` | Optional, once Sigmond's RAC tunnel is set up. Corrects the ssh login it advertises to the gateway dashboard, then, from a session over that tunnel, stops and disables `wd-remote-access`. |
-| `restore [--check]` | Puts the station back on WsprDaemon from the bundle. Re-enables a WD tunnel that `rac` retired before it stops anything, and leaves Sigmond's tunnel running. |
+| `restore [--check]` | Puts the station back on WsprDaemon from the bundle. Re-enables a WD tunnel that `rac` retired before it stops anything, unmasks the legacy `radiod@` units `prep` masked, and leaves Sigmond's tunnel running. |
 
 Typical run:
 
@@ -52,7 +52,7 @@ Typical run:
 2. **`smd align --apply`.** Aligns every component to the blessed release. It installs nothing new and never installs `sigmond-rac`.
 3. **FT4/FT8 SSRC collision.** WD's template lists 8 m (40.680 MHz) under both FT8 and FT4, and ka9q-python derives one SSRC for both, so one channel silently drops. `post` removes the duplicate from FT4.
 4. **systemd manager affinity.** Replaces WD's `radiod-cpu-affinity.conf` with `sigmond-cpu-affinity.conf` (everything except radiod's cores) and moves PID 1 there with taskset, because `daemon-reexec` does not narrow it.
-5. **Kernel isolation.** Sets `write_kernel_isolation = true`, runs `smd admin diag cpu-affinity --apply` (isolcpus, nohz_full and rcu_nocbs on radiod's cores, the FFT core included), masks irqbalance and enables `sigmond-guest-irq-affinity`, which moves every movable IRQ to the first non-radiod core pair.
+5. **Kernel isolation.** Sets `write_kernel_isolation = true`, runs `smd admin diag cpu-affinity --apply` (isolcpus, nohz_full and rcu_nocbs on radiod's cores, the FFT core included; on a CPU with two L3 caches, such as the Ryzen 5 5500U, Sigmond isolates radiod's whole cache group, so N6GN4 has 6-11 isolated while radiod runs on 10-11), masks irqbalance and enables `sigmond-guest-irq-affinity`, which moves every movable IRQ to the first non-radiod core pair.
 6. **CPU clocks.** See [CPU clock policy](#cpu-clock-policy).
 7. **IGMP querier.** A 130 s root listen. Installs `igmp-querier` if the LAN has no querier.
 8. **The station's own radiod channels.** See [Station radiod channels](#station-radiod-channels).
@@ -83,12 +83,14 @@ caps cannot fight Sigmond's. `post` then applies Sigmond's own policy:
 smd admin diag cpu-freq --apply
 ```
 
-- **radiod's cores** are pinned at one fixed clock (scaling_min == scaling_max; 3.2 GHz on KJ6MKI's 5560U). A steady clock keeps the FFT's timing predictable. Expect the FFT's CPU percentage to rise a little at a lower fixed clock (KJ6MKI: 44% → 49%). That does not mean more work.
-- **The other cores** (decoders, recorders, the rest of the system) run the powersave governor with a lower cap. On AMD's amd-pstate driver in active mode the cap cannot go below the nominal clock, so a 1.4 GHz cap really runs at about 2.4 GHz. If FT8 decodes start running long, look at this cap first.
+- **radiod's cores** are held at one fixed clock: scaling_min == scaling_max on older Sigmond, the performance governor at a 3.2 GHz cap on v3.96 (3.2 GHz on KJ6MKI's 5560U). On an isolated (nohz_full) core `/proc/cpuinfo` and scaling_cur_freq go stale and can read 400 MHz; count real cycles with `sudo perf stat -C <cpu> -e cycles sleep 5`. A steady clock keeps the FFT's timing predictable. Expect the FFT's CPU percentage to rise a little at a lower fixed clock (KJ6MKI: 44% → 49%). That does not mean more work.
+- **The other cores** (decoders, recorders, the rest of the system) run the powersave governor with a lower cap. On AMD's amd-pstate driver in active mode the cap cannot go below the nominal clock, so a 1.4 GHz cap really runs at about 2.4 GHz on some CPUs. On N6GN4's 5500U the decoder cores really ran at 1.4 GHz and 80-96% busy; `smd admin diag cpu-freq --other-max-mhz 3000 --apply --save` raised them and keeps the change across reboots. If FT8 decodes start running long, look at this cap first.
 - `smd-cpu-freq.service` re-applies the policy at every boot.
 
-`verify` fails if `smd-cpu-freq.service` is not enabled, or if any radiod core is not pinned
-(min ≠ max).
+`verify` fails if `smd-cpu-freq.service` is not enabled, if a radiod core floats (neither min == max nor
+the performance governor), or if `smd admin diag cpu-freq` reports a CPU off policy. It checks the kernel
+isolation against what smd staged in `/etc/default/grub.d/sigmond-cpu-isolation.cfg`, and that radiod's
+CPUs are inside it.
 
 ## Uploads: WD servers only
 
