@@ -939,6 +939,32 @@ cmd_prep() {
 }
 
 ### ================================================================= install
+### Sigmond seeds FFTW wisdom only from a bundle whose sidecar names this exact CPU model. A sidecar-less
+### /etc/fftw/wisdomf on a repo install is judged 'fresh' and replanned from scratch: hours with the station
+### silent (N6GN4's 5500U, 2026-12-06: ~4 h). On a WD station that file was planned on THIS host by WD's own
+### wisdom service, for the same radiod at the same sample rate. So when sigmond ships no bundle for this CPU,
+### mark WD's file adopted (the same sidecar sigmond writes for an image's baked wisdom): bring-up then only tops
+### up sizes radiod reports missing. Where a bundle exists, leave it alone and let sigmond seed the bundle.
+### `smd admin wisdom plan` remeasures everything later, at a time that suits the operator.
+adopt_wd_wisdom() {
+    local wf=/etc/fftw/wisdomf sc=/etc/fftw/wisdomf.cpu bdir=${SIGMOND_BASE}/sigmond/wisdom model s
+    [[ -s ${wf} ]] || { log "no WD-era ${wf}: sigmond seeds or plans wisdom itself"; return 0; }
+    [[ -e ${sc} ]] && { log "${sc} already exists: wisdom left to sigmond"; return 0; }
+    model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -1)
+    [[ -n ${model} ]] || { warn "no CPU model in /proc/cpuinfo: WD wisdom not adopted"; return 0; }
+    [[ -d ${bdir} ]] || { warn "${bdir} missing: WD wisdom not adopted"; return 0; }
+    for s in "${bdir}"/wisdomf-*.cpu; do
+        [[ -f ${s} ]] || continue
+        if grep -qxF "model=${model}" "${s}" || [[ $(head -1 "${s}") == "${model}" ]]; then
+            log "sigmond bundles wisdom for '${model}' ($(basename "${s}" .cpu)): it seeds that, WD's file is not adopted"
+            return 0
+        fi
+    done
+    log "sigmond has no wisdom bundle for '${model}': adopting WD's ${wf} ($(stat -c %s "${wf}") B, planned on this host)"
+    printf 'model=%s\nplanned_profiles=\nadopted=legacy-image\n# wd-to-sigmond %s: WD-era wisdom planned on this host; no sigmond bundle for this CPU\n' \
+        "${model}" "$(date -u +%FT%TZ)" | run sudo -n tee "${sc}" >/dev/null
+}
+
 cmd_install() {
     need_bundle; need_marker PREPPED; LOG=${BUNDLE}/install.log
     REPORTER=${REPORTER:-$(wd_reporter_id)}
@@ -954,6 +980,7 @@ cmd_install() {
     else
         log "sigmond already cloned; leaving it as is"
     fi
+    adopt_wd_wisdom
     ### bring-up runs in a new group context: install.sh just added us to the sigmond group
     ### always --non-interactive: this is a working station, so everything bring-up would ask is already known.
     ### Without it bring-up interviews for the radiod instance id and antenna whenever stdin is a terminal, and

@@ -55,6 +55,13 @@ is copied into Sigmond's radiod conf, and radiod is restarted. WD's stock text (
 is not copied. A description with quotes, or a station with more than one radiod on either side,
 gets a warning instead: set it with `smd config edit radiod`.
 
+FFTW wisdom: Sigmond seeds wisdom only from a bundle made for this exact CPU model. If a station's CPU
+has no bundle, Sigmond replans from scratch. That takes hours with the station silent (N6GN4's 5500U
+took about 4 h). When Sigmond has no bundle for the CPU, `install` instead adopts WD's
+`/etc/fftw/wisdomf`, which WD planned on this host. It writes the `adopted=legacy-image` sidecar that
+Sigmond uses for an image's baked wisdom. Bring-up then only tops up the sizes radiod reports missing.
+Where a bundle exists, Sigmond seeds it as before. `smd admin wisdom plan` remeasures everything later.
+
 ## What `post` fixes, in order
 
 1. **Checkout ownership.** git refuses to fetch or pull a checkout with mixed ownership. Root-owned checkouts under `/opt/git/sigmond` go to `sigmond`, and stray files in each `.git` go to the checkout's owner.
