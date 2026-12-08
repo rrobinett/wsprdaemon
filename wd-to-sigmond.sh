@@ -389,6 +389,14 @@ legacy_radiod_description() {   ### $1 = WD instance; prints the description its
     case ${d,,} in ""|rx888|"rx888 wsprdaemon"|*"set callsign"*) return ;; esac   ### WD/ka9q template placeholders
     printf '%s\n' "${d}"
 }
+restart_wspr_recorders() {   ### after a radiod restart: wspr-recorder keeps the old radiod's time anchor and records nothing
+    ### until it is restarted too (WB7ABP 2026-12-08: radiod back inside MultiStream's 15 s drop_timeout, no fresh ChannelInfo,
+    ### slots ~859 s off; the fix belongs in ka9q-python/wspr-recorder, this is the workaround until then)
+    local u
+    for u in $(systemctl list-units --no-legend --plain --state=active,activating 'wspr-recorder@*' | awk '{print $1}'); do
+        run sudo -n systemctl restart "${u}" || warn "${u} did not restart after radiod: WSPR stalls until it does"
+    done
+}
 fix_radiod_description() {   ### install: give sigmond's radiod the antenna description the station's WD radiod advertised
     [[ -d ${LEGACY_RADIO} ]] || return 0
     local -a old new; mapfile -t old < <(legacy_radiod_text "${LEGACY_RADIO}" | sed -n 's/^#@instance //p')
@@ -411,6 +419,7 @@ fix_radiod_description() {   ### install: give sigmond's radiod the antenna desc
         local esc=${desc//&/\\&}; esc=${esc//|/\\|}
         sudo -n sed -i -E "0,/^[[:space:]]*description[[:space:]]*=/s|^([[:space:]]*description[[:space:]]*=[[:space:]]*)\"?[^\"#]*\"?|\\1\"${esc}\" |" "${conf}"
         run sudo -n systemctl restart "radiod@${target}.service" || bad "radiod@${target} did not restart after the description change (backup beside the conf)"
+        restart_wspr_recorders
     done
 }
 report_custom_channels() {   ### $1 = dir with the WD radiod conf(s); check's preview
@@ -468,6 +477,7 @@ fix_custom_channels() {   ### post: append the station's own enabled channel sec
         local i=0; until sudo -n journalctl -u "${u}" --since "${t0}" --no-pager -o cat | grep -q 'channels started' || [[ $((i++)) -ge 20 ]]; do sleep 1; done
         sudo -n journalctl -u "${u}" --since "${t0}" --no-pager -o cat | grep 'channels started' | sed 's/^/        /' | tee -a "${LOG}"
     done
+    [[ -n ${restart} ]] && restart_wspr_recorders
     [[ ${added} -gt 0 ]] && log "carried ${added} channel section(s); the operator's decoders for them must be restarted on their side"
 }
 check_custom_channels() {   ### verify: every carried channel still configured; no conf.d fragment stranded beside a conf file
