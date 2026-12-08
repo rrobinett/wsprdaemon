@@ -934,6 +934,13 @@ cmd_prep() {
     if [[ ${ID}:${VERSION_ID} == ubuntu:22.04 ]] && ! dpkg -s python3.11-dev >/dev/null 2>&1; then
         run sudo -n apt-get install -y python3.11-dev || warn "python3.11-dev did not install: hf-timestd will fail its build preflight"
     fi
+    ### systemd-python (hamsci-physics, station-web) builds from source against libsystemd. Without the headers both
+    ### builds fail, so station-web never starts (:8000 refused) and smd align reports failures (WB7ABP 2026-12-07).
+    local p missing=()
+    for p in libsystemd-dev pkg-config; do dpkg -s "${p}" >/dev/null 2>&1 || missing+=("${p}"); done
+    if (( ${#missing[@]} )); then
+        run sudo -n apt-get install -y "${missing[@]}" || warn "${missing[*]} did not install: hamsci-physics and station-web will fail to build"
+    fi
     mark PREPPED
     log "PREP OK — next: $0 install"
 }
