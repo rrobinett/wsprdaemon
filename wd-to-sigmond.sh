@@ -1331,7 +1331,12 @@ cmd_verify() {
     wspr=$(sudo -n journalctl -u 'wspr-recorder@*' --since -10min --no-pager -o cat | grep -c 'spot_sink:cycle')
     [[ ${ft} -gt 0 ]] && ok "${ft} FT cycles batched in 10 min" || bad "no FT cycles in 10 min"
     [[ ${wspr} -gt 0 ]] && ok "${wspr} WSPR cycles in 10 min" || warn "no WSPR cycle in 10 min (wait one 2-min cycle after boot)"
-    if systemctl list-unit-files --no-legend grape-daily.timer | grep -q .; then
+    if ! systemctl list-unit-files --no-legend grape-daily.timer | grep -q .; then
+        :
+    elif [[ -z $(psws_station_id) ]]; then
+        ### the wd profile installs hf-timestd + the timer even where WD never recorded WWV (WB7ABP 2026-12-08)
+        log "grape-daily.timer installed but PSWS not enabled: no GRAPE dataset expected, timer state not checked"
+    else
         ### smd install starts it since sigmond 6ce1bc5 (KJ6MKI's install, before that, left it inactive)
         systemctl is-active -q grape-daily.timer && ok "grape-daily.timer active (packages each UTC day for PSWS)" || bad "grape-daily.timer inactive: no GRAPE dataset will be built or uploaded (sudo systemctl enable --now grape-daily.timer)"
     fi
