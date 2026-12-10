@@ -811,8 +811,13 @@ cmd_bundle() {
     [[ -f etc-wd-remote-access.tar ]] && sudo -n chmod 600 etc-wd-remote-access.tar
     tar_if usr-local.tar             usr/local/bin usr/local/sbin usr/local/lib usr/local/share/ka9q-radio usr/local/share/ka9q-web
     tar_if var-lib-ka9q-radio.tar    var/lib/ka9q-radio/wisdom var/lib/ka9q-radio/fft.log var/lib/ka9q-radio/save
-    tar -cpf home-config.tar -C "$(dirname "${WD_HOME}")" "$(basename "${WD_HOME}")/wsprdaemon.conf" \
-        $(cd "$(dirname "${WD_HOME}")" && ls -d "$(basename "${WD_HOME}")"/wsprdaemon.conf.bak* 2>/dev/null) || die "home-config.tar failed"
+    ### Glob straight into an array.  With nullglob on, `ls -d <glob>` that matches nothing runs a bare `ls -d`,
+    ### which prints ".", and tar archived the whole home (VY0ERC 2026-12-10: 179 GB, stopped at 30 GB).
+    local wd_parent wd_base conf_files
+    wd_parent=$(dirname "${WD_HOME}"); wd_base=$(basename "${WD_HOME}")
+    conf_files=( "${wd_base}/wsprdaemon.conf" )
+    for p in "${WD_HOME}"/wsprdaemon.conf.bak*; do conf_files+=( "${wd_base}/${p##*/}" ); done
+    tar -cpf home-config.tar -C "${wd_parent}" "${conf_files[@]}" || die "home-config.tar failed"
     {
         echo "# captured $(date -u +%FT%TZ) on $(hostname), $(uptime -p)"
         echo "## os"; . /etc/os-release; echo "${PRETTY_NAME} $(uname -r)"; cat /proc/cmdline
