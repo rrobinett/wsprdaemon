@@ -204,10 +204,13 @@ check_psws_key() {   ### $1 = report level for a refused key: bad (verify) or wa
     fi
 }
 
-### WD gateways: hs-uploader's wsprdaemon_tar pipeline logs in to gw1/gw2 over SFTP as its sender.
+### WD gateways: hs-uploader's wsprdaemon_tar pipeline logs in to gw1/gw2 over SFTP.  The login name is the
+### transport's sftp_user, else [identity] call with '/' made '_' (hs-uploader WsprdaemonTarSftp._sftp_user).
+### It is NOT the transport's 'sender', which only names the tars: N1DQ-1 (2026-12-07) had its account made
+### as N1DQ_1 from 'sender', the login test here passed on that account, and every real upload was refused.
 ### VK5ARG (2026-11-14/15) broke two ways, and both stayed silent for hours:
-###  - The sender had no SFTP account on the gateways.  WD <= 3.3 stations uploaded by FTP (noisegraphs) and
-###    never needed one.  Each failed upload is an sshd "Invalid user <sender>", and the gateways' fail2ban jail
+###  - The login had no SFTP account on the gateways.  WD <= 3.3 stations uploaded by FTP (noisegraphs) and
+###    never needed one.  Each failed upload is an sshd "Invalid user <login>", and the gateways' fail2ban jail
 ###    sshd-invalidusers bans the station's IP after 5 of them in 24 h, for 10 years, on ALL ports.  That ban also
 ###    refuses frpc on 35735, so the RAC tunnel you are working through dies with the uploads.
 ###  - The key hs-uploader uses was owned by wsprdaemon (mode 600) while hs-uploader runs as hsupload:
@@ -223,7 +226,7 @@ py311() {   ### a python with tomllib (3.11+): python3.11 on Ubuntu 22.04, pytho
         command -v "${p}" >/dev/null && "${p}" -c 'import tomllib' 2>/dev/null && { echo "${p}"; return; }
     done; echo python3
 }
-wd_tar_uploads() {   ### one line per wsprdaemon_tar transport: "<key> <sender> <server> [<server>...]"
+wd_tar_uploads() {   ### one line per wsprdaemon_tar transport: "<key> <sftp login> <server> [<server>...]"
     sudo -n "$(py311)" - <<'EOF' 2>/dev/null
 import glob, tomllib
 main = "/etc/hs-uploader/pipelines.toml"
@@ -241,8 +244,10 @@ for f in [main] + sorted(glob.glob("/etc/hs-uploader/pipelines.d/*.toml")):
     for p in d.get("pipeline", []):
         t = p.get("transport", {})
         if t.get("type") == "wsprdaemon_tar":
-            sender = t.get("sender") or idn.get("call", "")
-            print(t.get("ssh_key_file") or ident, sender, *t.get("servers", []))
+            # the name hs-uploader logs in with (WsprdaemonTarSftp._sftp_user), never t["sender"]
+            call = idn.get("call", "")
+            login = t.get("sftp_user") or (call.replace("/", "_") if call else "wsprdaemon")
+            print(t.get("ssh_key_file") or ident, login, *t.get("servers", []))
 EOF
 }
 uploader_key_files() {   ### every private key a pipeline names, plus the [identity] key
@@ -284,30 +289,30 @@ uploader_keys() {   ### $1 = fix (post) or check (verify): hs-uploader's user mu
     done
 }
 check_wd_sftp() {   ### $1 = report level for a refused login; returns 1 if any gateway refused
-    local level=${1:-bad} user line key sender servers srv refused=() failed=0
+    local level=${1:-bad} user line key login servers srv refused=() failed=0
     user=$(uploader_user)
     line=$(wd_tar_uploads | head -1)
     [[ -n ${line} ]] || { log "no wsprdaemon_tar pipeline in hs-uploader: no WD gateway login to check"; return 0; }
-    read -r key sender servers <<< "${line}"
+    read -r key login servers <<< "${line}"
     for srv in ${servers}; do
         if echo bye | sudo -n -u "${user}" sftp -q -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
                 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-                -i "${key}" "${sender}@${srv}" >/dev/null 2>&1; then
-            ok "WD gateway ${srv} accepts ${sender} with ${key##*/} (login only, nothing uploaded)"
+                -i "${key}" "${login}@${srv}" >/dev/null 2>&1; then
+            ok "WD gateway ${srv} accepts ${login} with ${key##*/} (login only, nothing uploaded)"
         else
             refused+=("${srv}"); failed=1
         fi
     done
     [[ ${failed} == 0 ]] && return 0
-    ${level} "WD gateway(s) ${refused[*]} refuse SFTP login as ${sender} with ${key}"
-    log "        Each failed upload is an sshd 'Invalid user ${sender}'; 5 in 24 h get this IP banned on ALL ports for"
+    ${level} "WD gateway(s) ${refused[*]} refuse SFTP login as ${login} with ${key}"
+    log "        Each failed upload is an sshd 'Invalid user ${login}'; 5 in 24 h get this IP banned on ALL ports for"
     log "        10 years, the RAC tunnel (frpc to 35735) included.  Keep uploads held (smd sink fill) until fixed."
     log "        On each refusing gateway, as root:"
-    log "          useradd -m -s /bin/false -G sftponly ${sender}; chown root:root /home/${sender}; chmod 755 /home/${sender}"
-    log "          install -d -o ${sender} -g ${sender} -m 700 /home/${sender}/.ssh"
-    log "          install -d -o ${sender} -g ${sender} -m 755 /home/${sender}/uploads"
-    log "          echo '<key below>' > /home/${sender}/.ssh/authorized_keys"
-    log "          chown ${sender}:${sender} /home/${sender}/.ssh/authorized_keys; chmod 600 /home/${sender}/.ssh/authorized_keys"
+    log "          useradd -m -s /bin/false -G sftponly ${login}; chown root:root /home/${login}; chmod 755 /home/${login}"
+    log "          install -d -o ${login} -g ${login} -m 700 /home/${login}/.ssh"
+    log "          install -d -o ${login} -g ${login} -m 755 /home/${login}/uploads"
+    log "          echo '<key below>' > /home/${login}/.ssh/authorized_keys"
+    log "          chown ${login}:${login} /home/${login}/.ssh/authorized_keys; chmod 600 /home/${login}/.ssh/authorized_keys"
     log "          fail2ban-client banned <this station's public IP>   (unbanip it in every jail that lists it)"
     sudo -n cat "${key}.pub" 2>/dev/null | sed 's/^/        /' | tee -a "${LOG:-/dev/null}"
     return 1
@@ -766,7 +771,8 @@ cmd_check() {
     local tunnels; tunnels=$(systemctl list-units --no-legend --plain 'wd-remote-access@*' 'wd-remote-access.service' | awk '$4=="running"{print $1}' | tr '\n' ' ')
     [[ -n ${tunnels} ]] && ok "RAC tunnels running (kept throughout): ${tunnels}" || warn "no wd-remote-access tunnel running: you may lose remote access"
     ### Sigmond's hs-uploader sends WSPR/FT spots to gw1/gw2 by SFTP as the reporter; WD <= 3.3 used FTP and has no account
-    log "  INFO  after install, hs-uploader logs in to gw1+gw2 by SFTP as '${rid:-<reporter>}' with a key made at install:"
+    local login=${rid//\//_}   ### hs-uploader logs in as its call with '/' made '_', never as the tar 'sender'
+    log "  INFO  after install, hs-uploader logs in to gw1+gw2 by SFTP as '${login:-<reporter>}' with a key made at install:"
     log "        that account + key must exist on both gateways BEFORE uploads are released, or fail2ban bans this IP on"
     log "        all ports (RAC tunnel too).  post tests the login and holds uploads until it passes."
     ### channels the operator added to WD's radiod conf (HF APRS, SSTV, ...): sigmond's fresh conf has none of them
