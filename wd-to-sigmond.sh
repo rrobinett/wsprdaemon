@@ -998,9 +998,14 @@ cmd_install() {
         run sudo -n mkdir -p "${SIGMOND_BASE}"
         run sudo -n chown "$(id -un)" "${SIGMOND_BASE}"
         run git clone https://github.com/HamSCI/sigmond "${SIGMOND_BASE}/sigmond"
-        ( cd "${SIGMOND_BASE}/sigmond" && run ./install.sh ) || die "sigmond install.sh failed"
     else
         log "sigmond already cloned; leaving it as is"
+    fi
+    ### Run install.sh whenever smd is missing, not only right after the clone: an install.sh that failed
+    ### (VY0ERC 2026-12-10: an esm.ubuntu.com 500 on one .deb) left the clone behind, and the rerun then
+    ### skipped install.sh and died at 'smd: not found'.
+    if [[ ! -x /usr/local/bin/smd ]]; then
+        ( cd "${SIGMOND_BASE}/sigmond" && run ./install.sh ) || die "sigmond install.sh failed: rerun install (it retries install.sh until smd exists)"
     fi
     adopt_wd_wisdom
     ### bring-up runs in a new group context: install.sh just added us to the sigmond group
