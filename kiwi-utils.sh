@@ -43,7 +43,7 @@ function check_kiwi_wspr_channels() {
     local kiwi_name=$1
     local kiwi_ip=$(get_receiver_ip_from_name ${kiwi_name})
 
-    local users_max=$(curl -s --connect-timeout 5 ${kiwi_ip}/status | awk -F = '/users_max/{print $2}')
+    local users_max=$(curl -s --connect-timeout 5 --max-time 10 ${kiwi_ip}/status | awk -F = '/users_max/{print $2}')
     if [[ -z "${users_max}" ]]; then
         wd_logger 2 "Kiwi '${kiwi_name}' not present or its SW doesn't report 'users_max', so nothing to do"
         return
@@ -53,7 +53,7 @@ function check_kiwi_wspr_channels() {
         return
     fi
 
-    local active_receivers_list=$( curl -s --connect-timeout 5 ${kiwi_ip}/users | sed -n '/"i":\([0-9]\),"n"/s//\n\1/gp' | ${GREP_CMD} "^[0-9]" )
+    local active_receivers_list=$( curl -s --connect-timeout 5 --max-time 10 ${kiwi_ip}/users | sed -n '/"i":\([0-9]\),"n"/s//\n\1/gp' | ${GREP_CMD} "^[0-9]" )
     if [[ -z "${active_receivers_list}" ]];  then
         wd_logger 2 " Kiwi '${kiwi_name}' not reporting users status or there are no active rx channels on it. So nothing to do"
         return
@@ -120,7 +120,7 @@ function let_kiwi_get_gps_lock() {
     local kiwi_ip=$(get_receiver_ip_from_name ${kiwi_name})
 
     ### Check to see if Kiwi reports gps status and if the Kiwi is locked to enough satellites
-    local kiwi_status=$(curl -s --connect-timeout 5 ${kiwi_ip}/status)
+    local kiwi_status=$(curl -s --connect-timeout 5 --max-time 10 ${kiwi_ip}/status)
     if [[ -z "${kiwi_status}" ]]; then
         wd_logger 1 " got no response from Kiwi '${kiwi_name}'"
         return
@@ -179,7 +179,7 @@ function let_kiwi_get_gps_lock() {
     fi
     wd_logger 2 " Kiwi '${kiwi_name}' reporting ${GPS_MIN_GOOD_COUNT} locks, but new count ${kiwi_fixes_count} == old count ${kiwi_last_fixes_count}, so fixes count has not changed"
     ### GPS fixes count has not changed. If there are active users or WD clients, kill those sessions so as to free the Kiwi to search for sats
-    local active_receivers_list=$( curl -s --connect-timeout 5 ${kiwi_ip}/users | sed -n '/"i":\([0-9]\),"n"/s//\n\1/gp' | ${GREP_CMD} "^[0-9]" )
+    local active_receivers_list=$( curl -s --connect-timeout 5 --max-time 10 ${kiwi_ip}/users | sed -n '/"i":\([0-9]\),"n"/s//\n\1/gp' | ${GREP_CMD} "^[0-9]" )
     if [[ -z "${active_receivers_list}" ]];  then
         wd_logger 2 " found no active rx channels on Kiwi '${kiwi_name}, so it is already searching for GPS"
         touch ${kiwi_gps_log_file}
@@ -257,7 +257,7 @@ function get_kiwi_status()
         if [[ -f ${kiwi_status_cache_file} ]]; then
             mv ${kiwi_status_cache_file} ${kiwi_status_cache_file}.old
         fi
-        curl --connect-timeout ${KIWI_GET_STATUS_TIMEOUT-4} ${kiwi_ip_port}/status 2> ${kiwi_status_cache_file}.stderr.txt > ${kiwi_status_cache_file}
+        curl --connect-timeout ${KIWI_GET_STATUS_TIMEOUT-4} --max-time 10 ${kiwi_ip_port}/status 2> ${kiwi_status_cache_file}.stderr.txt > ${kiwi_status_cache_file}
         local rc=$?
         if [[ ${rc} -ne 0 ]]; then
             ### Free the lock before returning the error
@@ -265,7 +265,7 @@ function get_kiwi_status()
             wd_mutex_unlock ${kiwi_status_mutex_name}  ${kiwi_status_dir} 
             rc1=$?
             if [[ ${rc1} -ne 0 ]] ; then
-                wd_logger 1 "ERROR: failed 'wd_mutex_free ${kiwi_status_mutex_name}  ${kiwi_status_dir}'  => ${rc1} after 'curl --connect-timeout ${KIWI_GET_STATUS_TIMEOUT-4} ${kiwi_ip_port}/status 2> ${kiwi_status_cache_file}.stderr.txt > ${kiwi_status_cache_file}' => ${rc}"
+                wd_logger 1 "ERROR: failed 'wd_mutex_free ${kiwi_status_mutex_name}  ${kiwi_status_dir}'  => ${rc1} after 'curl --connect-timeout ${KIWI_GET_STATUS_TIMEOUT-4} --max-time 10 ${kiwi_ip_port}/status 2> ${kiwi_status_cache_file}.stderr.txt > ${kiwi_status_cache_file}' => ${rc}"
             fi
             wd_logger 1 "ERROR: error or timeout updating status cache file from ${kiwi_ip_port}/status"
             return ${rc}
