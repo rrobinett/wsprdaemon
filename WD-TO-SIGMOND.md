@@ -194,8 +194,15 @@ with the uploads. The station still shows `wd-remote-access` as running, and frp
 `client exit success`, so it looks like the problem is on the station. It isn't: the spots
 queue locally and nothing reaches wsprnet.
 
-`post` and `verify` each test one login per gateway (login only, nothing uploaded; each failed
-test costs one fail2ban strike). If a gateway refuses the login:
+`post` and `verify` each test one login per gateway (login only, nothing uploaded). Only sshd's
+`Permission denied (...)` counts as a refusal; it costs one fail2ban strike, so it is not retried.
+Any other failure (timeout, reset, DNS) is tried 3 times, 10 s apart, and the error is printed. It
+never holds uploads that are already released (K6FOD, 2026-12-15); `post` just does not release them.
+
+Once both gateways accept the login, `verify` releases uploads still held by the install or by this
+script. It leaves a hold someone set by hand (`smd sink off` or `fill` with another reason) alone.
+
+If a gateway refuses the login:
 
 - `post` does not release uploads, and holds them with `smd sink fill` if they were already
   released. `verify` fails and holds them the same way.
@@ -213,7 +220,7 @@ test costs one fail2ban strike). If a gateway refuses the login:
   ```
 
 While uploads are held, Sigmond keeps WSPR spots for 24 hours but FT8 spots for only one hour,
-so make the account promptly, run `verify`, then `smd sink upload`.
+so make the account promptly, then run `verify`, which releases the uploads.
 
 `smd remote` cannot restore access on a converted station: there is no `sigmond-rac` there, and
 the station's RAC is still WsprDaemon's tunnel, unless `rac` has moved it to Sigmond's.

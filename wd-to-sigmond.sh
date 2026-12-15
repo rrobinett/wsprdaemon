@@ -215,8 +215,12 @@ check_psws_key() {   ### $1 = report level for a refused key: bad (verify) or wa
 ###    refuses frpc on 35735, so the RAC tunnel you are working through dies with the uploads.
 ###  - The key hs-uploader uses was owned by wsprdaemon (mode 600) while hs-uploader runs as hsupload:
 ###    'Load key "/etc/hs-uploader/keys/id_ed25519": Permission denied'.
-### Every login test below costs one fail2ban strike per gateway when the account is missing, so each phase
-### tests once, and post holds uploads (smd sink fill) rather than release them into a ban.
+### Every REFUSED login below costs one fail2ban strike per gateway when the account is missing, so a refusal is
+### never retried, and post holds uploads (smd sink fill) rather than release them into a ban.
+### K6FOD (2026-12-15): verify reported a gw2 login failure and held a working station's uploads, while gw2's log
+### shows no refused key.  Any sftp failure counted as a refusal, and -q hid the reason.  So: only sshd's own
+### "Permission denied (...)" is a refusal.  Anything else (timeout, reset, DNS) is retried, its error is shown,
+### and it never changes the station's upload switch.
 uploader_user() {
     local u; u=$(systemctl show -p User --value hs-uploader.service 2>/dev/null)
     echo "${u:-hsupload}"
@@ -288,22 +292,42 @@ uploader_keys() {   ### $1 = fix (post) or check (verify): hs-uploader's user mu
         fi
     done
 }
-check_wd_sftp() {   ### $1 = report level for a refused login; returns 1 if any gateway refused
-    local level=${1:-bad} user line key login servers srv refused=() failed=0
-    user=$(uploader_user)
+WD_SFTP_TRIES=3            ### logins per gateway when the failure is not a refusal
+WD_SFTP_RETRY_SECS=10
+wd_sftp_login() {   ### $1 key, $2 login@server: 0 accepted, 1 refused, 2 no answer; the reason is left in WD_SFTP_ERR
+    local key=$1 dest=$2 try out
+    for (( try=1; try<=WD_SFTP_TRIES; try++ )); do
+        (( try == 1 )) || sleep "${WD_SFTP_RETRY_SECS}"
+        ### no -q: it reduces every failure to "Connection closed"
+        if out=$(echo bye | sudo -n -u "$(uploader_user)" sftp -o BatchMode=yes -o IdentitiesOnly=yes \
+                -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null \
+                -o LogLevel=ERROR -i "${key}" "${dest}" 2>&1 >/dev/null); then
+            WD_SFTP_ERR=""; return 0
+        fi
+        WD_SFTP_ERR=$(echo "${out}" | tr -d '\r' | grep -v '^[[:space:]]*$' | paste -sd';' -)
+        ### ssh's final verdict, e.g. "K6FOD@gw2...: Permission denied (publickey).": a strike, so no second try
+        [[ ${out} == *"Permission denied ("* || ${out} == *"Too many authentication failures"* ]] && return 1
+    done
+    return 2
+}
+check_wd_sftp() {   ### $1 = report level for a failed login; 0 = all accept, 1 = a gateway refused, 2 = one gave no answer
+    local level=${1:-bad} line key login servers srv rc refused=() silent=0
     line=$(wd_tar_uploads | head -1)
     [[ -n ${line} ]] || { log "no wsprdaemon_tar pipeline in hs-uploader: no WD gateway login to check"; return 0; }
     read -r key login servers <<< "${line}"
     for srv in ${servers}; do
-        if echo bye | sudo -n -u "${user}" sftp -q -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
-                -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-                -i "${key}" "${login}@${srv}" >/dev/null 2>&1; then
-            ok "WD gateway ${srv} accepts ${login} with ${key##*/} (login only, nothing uploaded)"
-        else
-            refused+=("${srv}"); failed=1
-        fi
+        rc=0; wd_sftp_login "${key}" "${login}@${srv}" || rc=$?
+        case ${rc} in
+            0) ok "WD gateway ${srv} accepts ${login} with ${key##*/} (login only, nothing uploaded)" ;;
+            1) refused+=("${srv}"); log "        ${srv}: ${WD_SFTP_ERR}" ;;
+            *) silent=1
+               ${level} "WD gateway ${srv}: no SFTP login after ${WD_SFTP_TRIES} tries, but it did not refuse the key: ${WD_SFTP_ERR:-no error text}" ;;
+        esac
     done
-    [[ ${failed} == 0 ]] && return 0
+    if [[ ${#refused[@]} == 0 ]]; then
+        [[ ${silent} == 0 ]] && return 0
+        return 2
+    fi
     ${level} "WD gateway(s) ${refused[*]} refuse SFTP login as ${login} with ${key}"
     log "        Each failed upload is an sshd 'Invalid user ${login}'; 5 in 24 h get this IP banned on ALL ports for"
     log "        10 years, the RAC tunnel (frpc to 35735) included.  Keep uploads held (smd sink fill) until fixed."
@@ -321,6 +345,21 @@ hold_uploads_if_released() {   ### a released sink keeps the uploader failing lo
     "${SMD}" sink status 2>&1 | strip_ansi | grep -q 'site sink: upload' || return 0
     warn "uploads are released: holding them (smd sink fill) so the uploader cannot get this IP banned"
     run "${SMD}" sink fill --reason "WD gateway refuses the SFTP login (wd-to-sigmond)"
+}
+release_uploads_if_held() {   ### both gateways accept: undo the install's hold or this script's own, never an operator's
+    local site; site=$("${SMD}" sink status 2>&1 | strip_ansi | grep -m1 'site sink:')
+    case ${site} in
+        *"site sink: upload"*) ok "uploads are released" ;;
+        *"(wd-to-sigmond)"*|*"first install from the repos: held until checks pass"*)
+            if [[ ${DRY_RUN} == yes ]]; then
+                warn "uploads are held though both gateways accept the login: run 'smd sink upload'"
+            else
+                log "WD gateways accept the login: releasing this station's uploads"
+                run "${SMD}" sink upload || bad "smd sink upload failed: uploads still held; run 'smd sink upload'"
+            fi ;;
+        "") warn "cannot read the site sink switch (smd sink status)" ;;
+        *)  warn "uploads are held by someone's choice, so left alone (smd sink upload releases them): ${site#"${site%%[![:space:]]*}"}" ;;
+    esac
 }
 
 ### ---------------------------------------------------------------- the station's own radiod channels
@@ -1231,10 +1270,13 @@ cmd_post() {
     log "## uploads: hs-uploader must read its keys, and the WD gateways must accept its login, before release"
     uploader_keys fix
     log "## uploads: a repo install holds every upload until released"
-    if ! check_wd_sftp warn; then
+    local sftp_rc=0; check_wd_sftp warn || sftp_rc=$?
+    if [[ ${sftp_rc} == 1 ]]; then
         warn "uploads NOT released: a gateway refuses the login (above).  While held, sigmond keeps WSPR spots 24 h but"
-        warn "FT8 only 1 h: get the accounts made, re-test with '$0 verify' (one login per gateway), then: smd sink upload"
+        warn "FT8 only 1 h: get the accounts made, then run '$0 verify' (one login per gateway), which releases them"
         hold_uploads_if_released
+    elif [[ ${sftp_rc} == 2 ]]; then
+        warn "uploads NOT released: a gateway did not answer (above).  '$0 verify' releases them once both accept the login"
     else
         ### no prompt: this station uploaded under WD and the gateways just accepted its login, so release.
         ### A y/N here answered "no" whenever post ran without a terminal, leaving uploads held (N6GN5 2026-12-07).
@@ -1371,7 +1413,12 @@ cmd_verify() {
     check_wd_name_users "${inst:-<instance>}-status.local"
     check_rac
     uploader_keys check
-    check_wd_sftp bad || { [[ ${DRY_RUN} == yes ]] || hold_uploads_if_released; }
+    local sftp_rc=0; check_wd_sftp bad || sftp_rc=$?
+    case ${sftp_rc} in
+        0) release_uploads_if_held ;;
+        1) [[ ${DRY_RUN} == yes ]] || hold_uploads_if_released ;;
+        *) log "        no gateway refused the key, so the upload switch is left as it was; run '$0 verify' again" ;;
+    esac
     check_psws_key bad
     [[ ${RC} == 0 ]] && { log "VERIFY OK"; mark VERIFIED; } || log "VERIFY found problems (above)"
     return ${RC}
