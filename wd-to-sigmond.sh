@@ -867,7 +867,8 @@ cmd_check() {
         log "        $( [[ -e ${KA9Q_AUTOSTART} ]] && echo "with udev autostart on: handover sets ${KA9Q_AUTOSTART} aside" || echo "udev autostart off")"
         log "        sigmond then runs radiod@<inst> from its own checkout; the package stays installed (restore uses it)"
     fi
-    systemctl is-enabled -q hfdl.service 2>/dev/null && log "  INFO  dumphfdl (hfdl.service) in use: install adds hfdl-recorder"
+    systemctl is-enabled -q hfdl.service 2>/dev/null && log "  INFO  dumphfdl (hfdl.service) in use: install $(
+        hfdl_unsuited_cpu && echo "will NOT carry it over (5500U: not enough CPU)" || echo "adds hfdl-recorder")"
     log "legacy units found:"; legacy_units | sort -u | sed 's/^/    /'
     [[ ${RC} == 0 ]] && log "CHECK: no blockers" || log "CHECK: blockers above"
     return ${RC}
@@ -1076,6 +1077,11 @@ adopt_wd_wisdom() {
         "${model}" "$(date -u +%FT%TZ)" | run sudo -n tee "${sc}" >/dev/null
 }
 
+### HFDL does not fit on a Ryzen 5 5500U.  Its L3 is split between two 3-core CCXs: radiod gets one to itself, so every
+### other service shares the 6 CPUs of the other.  K6FOD (2026-12-15): hfdl-recorder took ~1.4 of them, left them 4%
+### idle and still lost packets itself; stopping it brought them back to ~20% idle.
+hfdl_unsuited_cpu() { grep -qE '^model name.*[[:space:]]5500U([[:space:]]|$)' "${CPUINFO:-/proc/cpuinfo}"; }
+
 finish_hf_timestd() {   ### the first `smd install hf-timestd` stops half way; complete it now that its config exists
     ### hf-timestd's installer defers phases 5-8 when there is no config ("re-run to install systemd units + start
     ### services"), and config init does not rerun it.  K6FOD (2026-12-15) was left with no metrology channels and no
@@ -1143,7 +1149,16 @@ cmd_install() {
         run sg sigmond -c "${SMD} start station-web" || warn "station-web did not start: journalctl -u station-web@default"
     fi
     ### ka9q-radio installs hfdl.service disabled on every host: only a station that used it gets hfdl-recorder
-    if grep -qE '^hfdl\.service .*(enabled=enabled|active=active)' "${BUNDLE}/unit-state.txt"; then
+    if hfdl_unsuited_cpu; then
+        grep -qE '^hfdl\.service .*(enabled=enabled|active=active)' "${BUNDLE}/unit-state.txt" \
+            && warn "the station ran dumphfdl, but HFDL stays off: a 5500U has too little CPU left for it beside WSPR/FT8"
+        ### a rerun, or an install made before this rule, may have left it on
+        if [[ -d ${SIGMOND_BASE}/hfdl-recorder ]]; then
+            log "5500U: disabling hfdl-recorder"
+            run sg sigmond -c "${SMD} stop hfdl-recorder" || warn "hfdl-recorder did not stop: read ${LOG}"
+            run sg sigmond -c "${SMD} disable hfdl-recorder" || warn "hfdl-recorder is still enabled: read ${LOG}"
+        fi
+    elif grep -qE '^hfdl\.service .*(enabled=enabled|active=active)' "${BUNDLE}/unit-state.txt"; then
         log "the station ran dumphfdl (hfdl.service): adding hfdl-recorder, instance ${REPORTER}"
         run sg sigmond -c "${SMD} install hfdl-recorder --yes" || warn "hfdl-recorder install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init hfdl-recorder --non-interactive" || warn "hfdl-recorder config init failed"
