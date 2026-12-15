@@ -141,7 +141,7 @@ line), in other words to stations that uploaded GRAPE under WsprDaemon.
 
 **`install`**
 - Installs `hamsci-physics` first: hf-timestd needs it as a path dependency and fails to install without it.
-- Installs `hf-timestd`.
+- Installs `hf-timestd`, configures it, then installs it again: its installer skips its systemd and chrony phases until a config exists. Sets its service profile to `full` so the metrology channels run.
 - Runs `smd config init` for both. The GRAPE upload pipeline (`grape-psws`) is only generated once hamsci-physics has its config.
 - Since sigmond 6ce1bc5, `smd install` also starts `grape-daily.timer`, which packages each UTC day at about 01:00 UTC. Without it no GRAPE dataset is built and nothing uploads.
 

@@ -823,7 +823,7 @@ cmd_check() {
         log "        $( [[ -e ${KA9Q_AUTOSTART} ]] && echo "with udev autostart on: handover sets ${KA9Q_AUTOSTART} aside" || echo "udev autostart off")"
         log "        sigmond then runs radiod@<inst> from its own checkout; the package stays installed (restore uses it)"
     fi
-    systemctl list-unit-files --no-legend hfdl.service | grep -q . && log "  INFO  dumphfdl (hfdl.service): install adds hfdl-recorder"
+    systemctl is-enabled -q hfdl.service 2>/dev/null && log "  INFO  dumphfdl (hfdl.service) in use: install adds hfdl-recorder"
     log "legacy units found:"; legacy_units | sort -u | sed 's/^/    /'
     [[ ${RC} == 0 ]] && log "CHECK: no blockers" || log "CHECK: blockers above"
     return ${RC}
@@ -1032,6 +1032,19 @@ adopt_wd_wisdom() {
         "${model}" "$(date -u +%FT%TZ)" | run sudo -n tee "${sc}" >/dev/null
 }
 
+finish_hf_timestd() {   ### the first `smd install hf-timestd` stops half way; complete it now that its config exists
+    ### hf-timestd's installer defers phases 5-8 when there is no config ("re-run to install systemd units + start
+    ### services"), and config init does not rerun it.  K6FOD (2026-12-15) was left with no metrology channels and no
+    ### HPPS refclock in chrony, so timestd-chrony-monitor failed every 5 minutes.
+    local conf=/etc/hf-timestd/timestd-config.toml
+    run sg sigmond -c "${SMD} install hf-timestd --yes" || warn "hf-timestd's second install pass failed: read ${LOG}"
+    ### the template's "rtp" profile turns metrology, L2 calibration and fusion OFF, which sigmond expects on
+    run sudo -n "${SIGMOND_BASE}/hf-timestd/venv/bin/python3" -m hf_timestd profile set full --config "${conf}" \
+        || warn "could not set hf-timestd's service profile to full in ${conf}"
+    run sudo -n systemctl restart chrony    ### chronyd reads refclocks only at start
+    run sg sigmond -c "${SMD} start hf-timestd" || warn "hf-timestd did not fully start: smd status"
+}
+
 cmd_install() {
     need_bundle; need_marker PREPPED; LOG=${BUNDLE}/install.log
     REPORTER=${REPORTER:-$(wd_reporter_id)}
@@ -1073,11 +1086,25 @@ cmd_install() {
         run sg sigmond -c "${SMD} install hf-timestd --yes" || warn "hf-timestd install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init hf-timestd --non-interactive" || warn "hf-timestd config init failed"
         run sg sigmond -c "${SMD} config init hamsci-physics --non-interactive" || warn "hamsci-physics config init failed (grape-psws stays unrendered without it)"
+        finish_hf_timestd
     fi
-    if grep -q '^hfdl\.service ' "${BUNDLE}/unit-state.txt"; then
+    ### sigmond enables station-web.service even where the profile does not install station-web: the alias unit names
+    ### no User=, so its "service user exists" guard passes and station-web@default fails at every boot (K6FOD
+    ### 2026-12-15, "Failed to determine user credentials").  Install and configure it for real.
+    if systemctl is-enabled -q station-web.service 2>/dev/null && ! id -u stationweb >/dev/null 2>&1; then
+        log "station-web is enabled but was never set up: installing it"
+        run sg sigmond -c "${SMD} install station-web --yes" || warn "station-web install failed: read ${LOG}"
+        run sg sigmond -c "${SMD} config init station-web --non-interactive" || warn "station-web config init failed"
+        run sudo -n systemctl reset-failed station-web.service station-web@default.service
+        run sg sigmond -c "${SMD} start station-web" || warn "station-web did not start: journalctl -u station-web@default"
+    fi
+    ### ka9q-radio installs hfdl.service disabled on every host: only a station that used it gets hfdl-recorder
+    if grep -qE '^hfdl\.service .*(enabled=enabled|active=active)' "${BUNDLE}/unit-state.txt"; then
         log "the station ran dumphfdl (hfdl.service): adding hfdl-recorder, instance ${REPORTER}"
         run sg sigmond -c "${SMD} install hfdl-recorder --yes" || warn "hfdl-recorder install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init hfdl-recorder --non-interactive" || warn "hfdl-recorder config init failed"
+        ### nothing else starts it: bring-up has already run (K6FOD: "enabled in topology, but not running")
+        run sg sigmond -c "${SMD} start hfdl-recorder" || warn "hfdl-recorder did not start: read ${LOG}"
         log "  hfdl-recorder's instance must be the reporter (${REPORTER}); remove a placeholder hfdl-recorder@default (KJ6MKI)"
     fi
     mark INSTALLED
