@@ -145,6 +145,11 @@ line), in other words to stations that uploaded GRAPE under WsprDaemon.
 - Runs `smd config init` for both. The GRAPE upload pipeline (`grape-psws`) is only generated once hamsci-physics has its config.
 - Since sigmond 6ce1bc5, `smd install` also starts `grape-daily.timer`, which packages each UTC day at about 01:00 UTC. Without it no GRAPE dataset is built and nothing uploads.
 
+**Disk space.** hf-timestd writes about 46 GB of raw IQ a day to `/var/lib/timestd/raw_buffer`.
+Sigmond's storage ledger prunes it from 85% full, but never today's or yesterday's data.
+- `check` warns when the disk that will hold it has less than 150 GB free. Free space, or mount a bigger drive at `/var/lib/timestd`, before converting.
+- `verify` repeats that warning, and fails if the ledger is not running or does not manage hf-timestd.
+
 **`post`**
 1. Copies WD's ids over: `PSWS_STATION_ID` and `PSWS_DEVICE_ID` from wsprdaemon.conf become
    `smd config psws --station <id> --instrument hf-timestd=<device id>`. The station keeps its

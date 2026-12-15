@@ -157,6 +157,49 @@ wd_recorded_wwv() {   ### an uncommented WWV/WWVB band in any WSPR_SCHEDULE line
     grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE ',(WWVB|WWV_[0-9_]+),'
 }
 
+### hf-timestd writes ~46 GB of raw WWV/WWVH IQ a day (K6FOD 2026-12-15: 6 channels, f16) to /var/lib/timestd/raw_buffer.
+### Since v3.96 only sigmond's storage ledger prunes it: from 85% full, and never today's or yesterday's day, so up to
+### ~92 GB can be undeletable.  Philip Gladstone's disk filled in two days (groups.io wsprdaemon #6690, 2026-12-15).
+WWV_WANT_GB=150
+check_wwv_space() {   ### room for hf-timestd's raw IQ, counting what raw_buffer already holds
+    local dir=/var/lib/timestd/raw_buffer held=0 avail mnt
+    [[ -d ${dir} ]] && held=$(sudo -n du -s -BG "${dir}" 2>/dev/null | tr -dc '0-9 \t' | awk '{print $1+0}')
+    while [[ ! -d ${dir} ]]; do dir=$(dirname "${dir}"); done
+    read -r avail mnt < <(df -BG --output=avail,target "${dir}" | tail -1)
+    avail=${avail//[^0-9]/}
+    if [[ -z ${avail} ]]; then
+        warn "cannot read the free space for hf-timestd's raw WWV IQ (${dir})"
+    elif [[ $((avail + ${held:-0})) -ge ${WWV_WANT_GB} ]]; then
+        ok "$((avail + ${held:-0})) GB on ${mnt} for hf-timestd's raw WWV IQ"
+    else
+        warn "only $((avail + ${held:-0})) GB on ${mnt} for hf-timestd's raw WWV IQ: want ${WWV_WANT_GB}+. It writes ~46 GB/day and the last two days are never pruned, so this disk can fill. Free space, or mount a bigger drive at /var/lib/timestd"
+    fi
+}
+check_wwv_pruning() {   ### verify: something really prunes raw_buffer
+    systemctl is-enabled -q timestd-core-recorder.service 2>/dev/null || return 0
+    check_wwv_space
+    ### hf-timestd before v3.96 prunes its own data
+    systemctl is-active -q timestd-prune.timer && { ok "timestd-prune.timer prunes hf-timestd's data"; return 0; }
+    systemctl is-active -q sigmond-storage.timer \
+        || { bad "sigmond-storage.timer inactive: nothing prunes raw_buffer and the disk will fill (sudo systemctl enable --now sigmond-storage.timer)"; return 0; }
+    local state
+    state=$(python3 - <<'EOF' 2>/dev/null
+import datetime as dt, json
+d = json.load(open("/run/sigmond/storage-status.json"))
+made = dt.datetime.strptime(d["generated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+age = (dt.datetime.now(dt.timezone.utc) - made).total_seconds()
+managed = any(c.get("client") == "hf-timestd" and c.get("managed") is True for c in d["clients"])
+print("stale" if age > 900 else "managed" if managed else "unmanaged")
+EOF
+)
+    case ${state} in
+        managed)   ok "sigmond's storage ledger prunes hf-timestd's raw IQ" ;;
+        unmanaged) bad "sigmond's storage ledger does not manage hf-timestd: nothing prunes raw_buffer (smd storage status)" ;;
+        stale)     bad "sigmond's storage ledger has not run for 15 minutes: nothing prunes raw_buffer (journalctl -u sigmond-storage)" ;;
+        *)         bad "no readable storage ledger status: is raw_buffer pruned? It runs every 2 minutes; if the host just booted, verify again (smd storage status)" ;;
+    esac
+}
+
 ### PSWS: the key the GRAPE upload pipeline will really use, and a login-only test with exactly that key.
 ### A converted station keeps id_rsa_wsprdaemon as hs-uploader's [identity] key (the WD gateways know it), while
 ### PSWS knows only the key registered at its portal (KJ6MKI: id_ed25519_host; id_rsa_wsprdaemon is REFUSED).
@@ -806,6 +849,7 @@ cmd_check() {
         && warn "a public IPv4 address is on this host: smd bringup refuses until /etc/sigmond/allow-public-ip exists"
     local free_gb; free_gb=$(df -BG --output=avail /opt | tail -1 | tr -dc 0-9)
     [[ ${free_gb} -ge 20 ]] && ok "${free_gb} GB free under /opt" || bad "${free_gb} GB free under /opt: want 20+"
+    wd_recorded_wwv && check_wwv_space
     ### legacy-RAC hosts (WD <= 3.4.5, e.g. VK5ARG) run the untemplated wd-remote-access.service, not wd-remote-access@gw*
     local tunnels; tunnels=$(systemctl list-units --no-legend --plain 'wd-remote-access@*' 'wd-remote-access.service' | awk '$4=="running"{print $1}' | tr '\n' ' ')
     [[ -n ${tunnels} ]] && ok "RAC tunnels running (kept throughout): ${tunnels}" || warn "no wd-remote-access tunnel running: you may lose remote access"
@@ -1435,6 +1479,7 @@ cmd_verify() {
         ### smd install starts it since sigmond 6ce1bc5 (KJ6MKI's install, before that, left it inactive)
         systemctl is-active -q grape-daily.timer && ok "grape-daily.timer active (packages each UTC day for PSWS)" || bad "grape-daily.timer inactive: no GRAPE dataset will be built or uploaded (sudo systemctl enable --now grape-daily.timer)"
     fi
+    check_wwv_pruning
     check_custom_channels
     local inst; inst=$(sigmond_radiod_instances | head -1)
     check_wd_name_users "${inst:-<instance>}-status.local"
