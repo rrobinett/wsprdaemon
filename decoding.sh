@@ -2806,7 +2806,8 @@ function decoding_daemon() {
                 local decode_dir="F_${returned_seconds}"
                 local decode_dir_path=$(realpath ${decode_dir})
                 mkdir -p ${decode_dir_path}
-                rm -f ${decode_dir_path}/decoded.txt
+                ### For every FST4W spot jt9 also appends 12 kB of spectrum data to fort.52.  Nothing reads it, and it grew without limit in /dev/shm (5 GB at N2YCH after 59 days)
+                rm -f ${decode_dir_path}/decoded.txt ${decode_dir_path}/fort.52
                 decoder_fine_freq_flag "${JT9_CMD}" "--help" "--fine-freq" "--fine-freq"
                 local jt9_fine_freq="${DECODER_FINE_FREQ_FLAG}"
                 wd_logger 1 "FST4W decode a ${returned_seconds} second wav file by running cmd: '${JT9_CMD} -a ${decode_dir_path} --fst4w ${jt9_fine_freq} -p ${returned_seconds} -f 1500 -F 100 ${decoder_input_wav_filename}  >& jt9_output.txt'"
