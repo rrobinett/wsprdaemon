@@ -384,6 +384,102 @@ check_wd_sftp() {   ### $1 = report level for a failed login; 0 = all accept, 1 
     sudo -n cat "${key}.pub" 2>/dev/null | sed 's/^/        /' | tee -a "${LOG:-/dev/null}"
     return 1
 }
+### The WD user's own ssh keys carry over.  Under WD the uploads logged in with ~/.ssh/id_rsa or id_ed25519, so those
+### are the keys gw1/gw2 and PSWS know; the install makes a new id_ed25519_host that neither has seen.  K9TRV
+### (2026-12-28) had to be moved back by hand: gw1/gw2 knew its id_rsa and PSWS its id_ed25519.
+### All candidates go in ONE connection, because each refused connection can cost a fail2ban strike (above).
+declare -r HSU_KEYS=${HSU_KEYS:-/etc/hs-uploader/keys}
+declare -r HSU_MANIFEST=${HSU_MANIFEST:-/etc/hs-uploader/pipelines.toml}
+wd_user_keys() {   ### the WD user's private keys that need no passphrase, one per line
+    local k
+    for k in "${HOME}/.ssh/id_ed25519" "${HOME}/.ssh/id_rsa" "${HOME}/.ssh/id_ecdsa"; do
+        [[ -f ${k} ]] && ssh-keygen -y -P "" -f "${k}" >/dev/null 2>&1 && echo "${k}"
+    done
+}
+accepted_key() {   ### $1 = login@server, then the keys to offer in order; prints the one that logged in.  1 = none did
+    local dest=$1 k out args=(); shift
+    for k in "$@"; do args+=(-i "${k}"); done
+    out=$(echo bye | sudo -n sftp -v -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null "${args[@]}" "${dest}" 2>&1) || return 1
+    k=$(sed -n 's/.*Server accepts key: \([^ ]*\) .*/\1/p' <<< "${out}" | tail -1)
+    [[ -n ${k} ]] && echo "${k}"
+}
+same_key() {   ### $1, $2 = private key files: 0 when they hold the same key
+    [[ "$(sudo -n ssh-keygen -y -P "" -f "$1" 2>/dev/null | cut -d' ' -f1,2)" == "$(sudo -n ssh-keygen -y -P "" -f "$2" 2>/dev/null | cut -d' ' -f1,2)" ]]
+}
+install_uploader_key() {   ### $1 = private key, $2 = its name under HSU_KEYS: a copy that only hs-uploader's user can read
+    local user group; user=$(uploader_user); group=$(sudo -n stat -c %G "${HSU_KEYS}") || return 1
+    run sudo -n install -m 600 -o "${user}" -g "${group}" "$1" "${HSU_KEYS}/$2" || return 1
+    [[ ${DRY_RUN} == yes ]] && return 0
+    sudo -n ssh-keygen -y -P "" -f "${HSU_KEYS}/$2" | sudo -n tee "${HSU_KEYS}/$2.pub" >/dev/null || return 1
+    sudo -n chmod 644 "${HSU_KEYS}/$2.pub"
+}
+set_identity_key() {   ### $1 = key file for [identity] ssh_key_file; sigmond's later renders keep it (installed_key_override)
+    local tmp; tmp=$(mktemp)
+    if ! sudo -n cat "${HSU_MANIFEST}" | python3 -c '
+import re, sys
+text, key = sys.stdin.read(), sys.argv[1]
+m = re.search(r"(?ms)^\[identity\][ \t]*\n.*?(?=^\[|\Z)", text)
+if not m:
+    sys.exit("no [identity] section")
+line = "ssh_key_file = \"%s\"" % key
+sec, n = re.subn(r"(?m)^ssh_key_file\s*=.*$", lambda _: line, m.group(0), count=1)
+if not n:
+    sec = sec.replace("\n", "\n" + line + "\n", 1)
+sys.stdout.write(text[:m.start()] + sec + text[m.end():])' "$1" > "${tmp}"; then
+        rm -f "${tmp}"; return 1
+    fi
+    log "+ set [identity] ssh_key_file = $1 in ${HSU_MANIFEST}"
+    if [[ ${DRY_RUN} != yes ]]; then
+        sudo -n cp -p "${HSU_MANIFEST}" "${HSU_MANIFEST}.before-wd-key" \
+            && sudo -n tee "${HSU_MANIFEST}" < "${tmp}" >/dev/null || { rm -f "${tmp}"; return 1; }
+        run sudo -n systemctl restart hs-uploader.service
+    fi
+    rm -f "${tmp}"
+}
+carry_wd_gateway_key() {   ### use the WD user's key for gw1/gw2 when they know it and not the new one
+    local line key login servers srv got name keys=()
+    line=$(wd_tar_uploads | head -1)
+    [[ -n ${line} ]] || return 0
+    read -r key login servers <<< "${line}"
+    ### another name than the install's: a choice already made, by the operator or by an earlier run of this
+    case ${key##*/} in id_ed25519_host|id_ed25519) ;; *) return 0 ;; esac
+    mapfile -t keys < <(wd_user_keys)
+    [[ ${#keys[@]} -gt 0 ]] || return 0
+    srv=${servers%% *}
+    sudo -n test -f "${key}" && keys=("${key}" "${keys[@]}")
+    got=$(accepted_key "${login}@${srv}" "${keys[@]}") || return 0      ### check_wd_sftp reports it
+    [[ ${got} == "${key}" ]] && return 0
+    name=${got##*/}_wsprdaemon
+    if install_uploader_key "${got}" "${name}" && set_identity_key "${HSU_KEYS}/${name}"; then
+        ok "${srv} knows WD's own ${got}: hs-uploader now logs in with a copy, ${name}"
+    else
+        bad "${srv} knows WD's own ${got}, but it could not be installed for hs-uploader"
+    fi
+}
+carry_psws_key() {   ### $1 = PSWS station id: make WD's key the PSWS key when PSWS knows it and not the new one
+    local sid=$1 host=${HSU_KEYS}/id_ed25519_host got ident keys=() saved
+    mapfile -t keys < <(wd_user_keys)
+    [[ ${#keys[@]} -gt 0 ]] || return 0
+    sudo -n test -f "${host}" && keys=("${host}" "${keys[@]}")
+    got=$(accepted_key "${sid}@pswsnetwork.eng.ua.edu" "${keys[@]}") || return 0     ### check_psws_key reports it
+    [[ ${got} == "${host}" ]] && return 0
+    if sudo -n test -f "${host}" && ! same_key "${host}" "${got}"; then
+        ### the WD gateways may know the key about to be replaced: keep it for them under its own name
+        read -r ident _ <<< "$(wd_tar_uploads | head -1)"
+        if [[ ${ident} == "${host}" ]]; then
+            install_uploader_key "${host}" id_ed25519_wsprdaemon_gw && set_identity_key "${HSU_KEYS}/id_ed25519_wsprdaemon_gw" \
+                || { bad "cannot keep the WD gateways' key apart from the PSWS key: PSWS key left as it is"; return 0; }
+        fi
+        saved=${host}.before-wd-$(date -u +%Y%m%dT%H%M%SZ)
+        run sudo -n cp -p "${host}" "${saved}" || { bad "cannot save ${host}: PSWS key left as it is"; return 0; }
+    fi
+    if install_uploader_key "${got}" id_ed25519_host; then
+        ok "PSWS knows WD's own ${got} for ${sid}: it is now ${host}${saved:+ (the generated key is kept as ${saved##*/})}"
+    else
+        bad "PSWS knows WD's own ${got}, but it could not be installed as ${host}"
+    fi
+}
 hold_uploads_if_released() {   ### a released sink keeps the uploader failing logins, i.e. walking toward the ban
     "${SMD}" sink status 2>&1 | strip_ansi | grep -q 'site sink: upload' || return 0
     warn "uploads are released: holding them (smd sink fill) so the uploader cannot get this IP banned"
@@ -1345,6 +1441,7 @@ fix_psws() {
         warn "hf-timestd installed but no PSWS_STATION_ID/PSWS_DEVICE_ID in wsprdaemon.conf: run smd config psws --station Sxxxxxx --instrument hf-timestd=NNN"
         return 0
     fi
+    sid=$(psws_station_id); [[ -n ${sid} ]] && carry_psws_key "${sid}"
     check_psws_key warn
 }
 
@@ -1362,6 +1459,8 @@ cmd_post() {
     fix_custom_channels
 
     fix_upload_routing
+    log "## uploads: keep the ssh keys WD uploaded with, where the servers know them"
+    carry_wd_gateway_key
     fix_psws
 
     log "## devices sigmond adopted that no client can read"

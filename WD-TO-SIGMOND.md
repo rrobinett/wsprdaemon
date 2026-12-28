@@ -74,7 +74,7 @@ Where a bundle exists, Sigmond seeds it as before. `smd admin wisdom plan` remea
 8. **The station's own radiod channels.** See [Station radiod channels](#station-radiod-channels).
 9. **Upload routing.** See [Uploads](#uploads-wd-servers-only).
 10. **PSWS / GRAPE.** See [PSWS / GRAPE](#psws--grape).
-11. **hs-uploader's keys.** hs-uploader runs as `hsupload`; any key it names that `hsupload` cannot read is chowned to it (VK5ARG: `id_ed25519` was left `wsprdaemon`-owned, mode 600).
+11. **hs-uploader's keys.** The keys WD uploaded with carry over: if gw1 knows one of the WD user's `~/.ssh` keys and not the key Sigmond made, hs-uploader gets a copy named `<key>_wsprdaemon`; the same test against PSWS decides `id_ed25519_host` (see [PSWS / GRAPE](#psws--grape)). All candidates go in one connection per server, so a station with no gateway account costs one fail2ban strike, not one per key. K9TRV, 2026-12-28: gw1/gw2 knew its `id_rsa`, PSWS its `id_ed25519`, and neither knew the new key. hs-uploader runs as `hsupload`; any key it names that `hsupload` cannot read is chowned to it (VK5ARG: `id_ed25519` was left `wsprdaemon`-owned, mode 600).
 12. **Releases uploads** (`smd sink upload`) without asking, **but only if gw1 and gw2 accept the uploader's SFTP login** (see [The WD gateway SFTP account](#the-wd-gateway-sftp-account)); then prints `smd status`.
 
 ## Station radiod channels
@@ -154,11 +154,13 @@ Sigmond's storage ledger prunes it from 85% full, but never today's or yesterday
 1. Copies WD's ids over: `PSWS_STATION_ID` and `PSWS_DEVICE_ID` from wsprdaemon.conf become
    `smd config psws --station <id> --instrument hf-timestd=<device id>`. The station keeps its
    existing PSWS station and instrument; no new account is needed.
-2. Runs the PSWS key check below. Here a refused key is only a WARN, because the operator may not have registered it yet.
+2. If PSWS knows one of the WD user's `~/.ssh` keys for this station and not the key Sigmond made,
+   installs that key as `id_ed25519_host` and keeps the generated one beside it as
+   `id_ed25519_host.before-wd-<time>`.
+3. Runs the PSWS key check below. Here a refused key is only a WARN, because the operator may not have registered it yet.
 
-**Operator step (cannot be automated):** log in at <https://pswsnetwork.eng.ua.edu/>, open the
-station and add the public key the script printed. Under Sigmond the uploader uses its own key,
-so the key WD used for GRAPE will not do.
+**Operator step, only if that check still warns:** log in at <https://pswsnetwork.eng.ua.edu/>,
+open the station and add the public key the script printed.
 
 ### The PSWS key check
 
@@ -188,7 +190,8 @@ smd psws verify      # live login as the station id (no upload)
 
 hs-uploader's `wspr-wsprdaemon` pipeline sends each cycle's WSPR and FT spots as a tar to
 `gw1.wsprdaemon.org` and `gw2.wsprdaemon.org` by SFTP, logging in as its `sender` (the reporter)
-with the `[identity]` key Sigmond made at install. That account must exist on **both** gateways,
+with the `[identity]` key: WD's own key when gw1 knows it (`post` step 11), else the one Sigmond made
+at install. That account must exist on **both** gateways,
 in the `sftponly` group, with that key, before uploads are released. WsprDaemon 3.3 and older
 uploaded by FTP (`noisegraphs`), so such a station may never have had one.
 
