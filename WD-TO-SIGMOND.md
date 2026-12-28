@@ -19,7 +19,7 @@ own tunnel has been set up and works, `rac` retires the WD tunnel (see
 
 | Phase | What it does |
 |---|---|
-| `check` | Read-only. Is this station a candidate, and what will not carry over (MERG_ receivers, WWV/GRAPE, missing python3.11-dev), and lists the station's own radiod channels that `post` will carry over. Warns about station scripts that still poll radiod as `hf.local` (see [Station scripts that use hf.local](#station-scripts-that-use-hflocal)). Finds the RAC tunnel in either form, `wd-remote-access@gw*` or the legacy `wd-remote-access.service`. |
+| `check` | Read-only. Is this station a candidate (Debian 12/13 and Ubuntu 22.04/24.04/26.04 pass; a newer Debian or Ubuntu gets a warning, anything else a FAIL), and what will not carry over (MERG_ receivers, WWV/GRAPE, missing python3.11-dev), and lists the station's own radiod channels that `post` will carry over. Warns about station scripts that still poll radiod as `hf.local` (see [Station scripts that use hf.local](#station-scripts-that-use-hflocal)). Finds the RAC tunnel in either form, `wd-remote-access@gw*` or the legacy `wd-remote-access.service`. |
 | `bundle` | Captures the revert bundle under `~/wd-to-sigmond/bundle-*`. Read-only for the running stack. |
 | `handover` | Stops and disables the WsprDaemon stack, which frees the RX888. |
 | `prep` | Moves legacy radiod confs out of Sigmond's way and masks their `radiod@` units (Sigmond's install would otherwise re-enable them), removes WD's host tuning (wd-cpu-freq, wd-resctrl, wd-irq-affinity) and resets the CPU clock limits to the hardware range, handles WD's systemd manager CPUAffinity, installs python3.11-dev on Ubuntu 22.04, and installs libsystemd-dev + pkg-config (systemd-python builds against them). |

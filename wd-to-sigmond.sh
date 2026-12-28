@@ -802,14 +802,30 @@ check_rac() {   ### verify: the dashboard's login exists here; one tunnel, not t
 }
 
 ### ================================================================= check
+### Which hosts can take sigmond: prints tested, newer (another release above the floor, untried: warn, never block) or
+### no.  Ubuntu 26.04 was refused here only because nobody had added it (K9TRV 2026-12-28); a full install passed on
+### 26.04.1 the same day.
+os_support() {   ### $1 = os-release ID, $2 = VERSION_ID
+    case "$1:$2" in
+        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04) echo tested; return ;;
+    esac
+    local floor
+    case "$1" in debian) floor=1200 ;; ubuntu) floor=2204 ;; *) echo no; return ;; esac
+    ### 26.10 -> 2610, 14 -> 1400; Debian testing has no VERSION_ID, which is newer than any release
+    [[ -z $2 && $1 == debian ]] && { echo newer; return; }
+    [[ $2 =~ ^([0-9]+)(\.([0-9]+))?$ ]] || { echo no; return; }
+    (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[3]:-0} >= floor )) && echo newer || echo no
+}
+
 cmd_check() {
     LOG=/dev/null
     log "### wd-to-sigmond check on $(hostname) — read-only"
     . /etc/os-release
     log "os: ${PRETTY_NAME}, kernel $(uname -r), $(ncpus) CPUs: $(lscpu | sed -n 's/^Model name: *//p')"
-    case "${ID}:${VERSION_ID}" in
-        debian:12|debian:13|ubuntu:22.04|ubuntu:24.04) ok "OS is one sigmond's bare-metal guide supports" ;;
-        *) bad "OS ${PRETTY_NAME} is not in sigmond's bare-metal list (Debian 12/13, Ubuntu 22.04+)" ;;
+    case "$(os_support "${ID}" "${VERSION_ID:-}")" in
+        tested) ok "OS ${PRETTY_NAME} is one sigmond's bare-metal guide supports" ;;
+        newer)  warn "OS ${PRETTY_NAME} is not one we have tested (Debian 12/13, Ubuntu 22.04/24.04/26.04): it will probably work, but nobody has checked" ;;
+        *)      bad "OS ${PRETTY_NAME} is not one sigmond's bare-metal guide supports (Debian 12 or later, Ubuntu 22.04 or later)" ;;
     esac
     [[ $(uname -m) == x86_64 ]] && ok "x86-64" || bad "arch $(uname -m): sigmond's bare-metal path is x86-64"
 
