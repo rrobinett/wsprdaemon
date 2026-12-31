@@ -70,9 +70,21 @@ ok()   { log "  OK    $*"; }
 warn() { log "  WARN  $*"; }
 bad()  { log "  FAIL  $*"; RC=1; }
 die()  { log "FATAL: $*"; exit 3; }
+### smd refuses at once while another smd holds its lock (only one started by systemd waits).  Restarting radiod starts a
+### hook that holds it for a minute or two while the recorders restart: on K9TRV-2 (2026-12-31) `install` restarted radiod
+### for its description, and hamsci-physics, hf-timestd and station-web were then all refused.
+declare -r SMD_LOCK=${SMD_LOCK:-/var/lib/sigmond/lifecycle.lock}
+SMD_LOCK_WAIT_SECS=900
+wait_smd_lock() {
+    [[ -e ${SMD_LOCK} ]] || return 0
+    sudo -n flock -n "${SMD_LOCK}" true && return 0
+    log "another smd is at work: waiting for it, up to ${SMD_LOCK_WAIT_SECS} s"
+    sudo -n flock -w "${SMD_LOCK_WAIT_SECS}" "${SMD_LOCK}" true || warn "smd's lock is still held after ${SMD_LOCK_WAIT_SECS} s: ${SMD_LOCK}"
+}
 run()  {
     log "+ $*"
     [[ ${DRY_RUN} == yes ]] && return 0
+    [[ -n ${SMD:-} && $* == *"${SMD}"* ]] && wait_smd_lock
     "$@" 2>&1 | tee -a "${LOG:-/dev/null}"
     return "${PIPESTATUS[0]}"
 }
