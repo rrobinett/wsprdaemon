@@ -36,6 +36,11 @@
 #   --callsign CALL    default: the reporter id up to the first '/' or '-'
 #   --yes              no prompts
 #
+# post options:
+#   --manifest FILE    align to, and record, the release candidate FILE describes, not the newest blessed release.
+#                      install clones sigmond main: against the blessed release every newer component is left as it
+#                      is but reported as drift.
+#
 # Global options:  --bundle DIR (default: newest ~/wd-to-sigmond/bundle-*)   --dry-run   --yes
 #
 # Until `rac`, it never touches wd-remote-access@* (the RAC tunnel you arrive over), the WsprDaemon git
@@ -62,6 +67,7 @@ YES=no
 BUNDLE=""
 PROFILE=wd
 REPORTER="" GRID="" CALLSIGN=""
+MANIFEST=""
 RC=0
 
 ### ---------------------------------------------------------------- helpers
@@ -1446,11 +1452,19 @@ fix_psws() {
 }
 
 cmd_post() {
+    ### checked before anything changes: a mistyped path must not end in an align to the blessed release
+    [[ -z ${MANIFEST} || -r ${MANIFEST} ]] || die "cannot read --manifest ${MANIFEST}"
     need_bundle; need_marker INSTALLED; LOG=${BUNDLE}/post.log
     log "### post — the fixes KJ6MKI needed after bring-up"
     fix_checkout_ownership
-    log "## align every component to the blessed release (installs nothing new; never sigmond-rac)"
-    run "${SMD}" align --apply || warn "smd align reported a failure; it names the stale services and the smd restart to run"
+    local target=()
+    if [[ -n ${MANIFEST} ]]; then
+        log "## align every component to the release candidate in ${MANIFEST} (installs nothing new; never sigmond-rac)"
+        target=(--manifest "${MANIFEST}")
+    else
+        log "## align every component to the blessed release (installs nothing new; never sigmond-rac)"
+    fi
+    run "${SMD}" align ${target[@]+"${target[@]}"} --apply || warn "smd align reported a failure; it names the stale services and the smd restart to run"
     fix_ft_ssrc_collisions
     fix_manager_affinity
     fix_kernel_isolation
@@ -1718,6 +1732,7 @@ while [[ $# -gt 0 ]]; do
         --reporter) REPORTER=$2; shift 2 ;;
         --grid)     GRID=$2; shift 2 ;;
         --callsign) CALLSIGN=$2; shift 2 ;;
+        --manifest) MANIFEST=$2; shift 2 ;;
         --check)    RESTORE_CHECK=--check; shift ;;
         *) echo "unknown option $1"; exit 2 ;;
     esac
