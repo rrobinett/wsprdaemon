@@ -707,7 +707,7 @@ function upload_to_wsprdaemon_daemon() {
             fi
             wd_logger 1 "SIGNAL_LEVEL_UPLOAD_ID is not defined in wsprdaemon.conf, so use the first receiver's reporter id '${site_name}' as the site name to use in creating the WD .tgz file for upload"
         fi
-        local tar_file_name="${site_name}_$(date -u +%g%m%d_%H%M_%S).tbz"
+        local tar_file_name="${site_name}_$(date -u +%y%m%d_%H%M_%S).tbz"
         local tar_file_path="${UPLOADS_TMP_WSPRDAEMON_ROOT_DIR}/${tar_file_name}"
         mkdir -p ${UPLOADS_TMP_WSPRDAEMON_ROOT_DIR}
         wd_logger 1 "Creating tar file '${tar_file_path}' with:  '( cd ${UPLOADS_ROOT_DIR}; tar cfj ${tar_file_path} \${tar_source_file_list[*]})"
