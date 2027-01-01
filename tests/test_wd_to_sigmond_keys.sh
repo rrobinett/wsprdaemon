@@ -118,4 +118,9 @@ S000999@'${PSWS}' 3" ]]'
   ssh-keygen -q -p -P "" -N secret -f "${HOME}/.ssh/id_rsa"
   check "a key with a passphrase is not offered" '[[ $(wd_user_keys) == ${HOME}/.ssh/id_ed25519 ]]'
   exit ${FAILED} ) || FAILED=1
+( setup; mkdir "${T}/rac"; export RAC_KEY=${T}/rac/id_ed25519; ssh-keygen -q -t ed25519 -N "" -f "${RAC_KEY}"; load   ### the account is the RAC tunnel's (K9TRV-5)
+  known gw1.test "${RAC_KEY}.pub"
+  carry_wd_gateway_key >/dev/null
+  check "RAC account: hs-uploader gets the RAC key" '[[ $(ident) == ${HSU_KEYS}/id_ed25519_rac ]] && cmp -s ${RAC_KEY} ${HSU_KEYS}/id_ed25519_rac'
+  exit ${FAILED} ) || FAILED=1
 [[ ${FAILED} == 0 ]] && echo "all passed"; exit ${FAILED}
