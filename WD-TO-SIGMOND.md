@@ -195,6 +195,9 @@ at install. That account must exist on **both** gateways,
 in the `sftponly` group, with that key, before uploads are released. WsprDaemon 3.3 and older
 uploaded by FTP (`noisegraphs`), so such a station may never have had one.
 
+The name must match too. WD may have uploaded under another one: K9TRV-2 (2026-12-31) uploaded as `K9TRV_2`, and the
+gateways' `K9TRV-2` was a leftover of the RAC tunnel with a different key. `check` warns when the names differ.
+
 What happens without it (VK5ARG, 2026-11-14/15): every upload is an sshd `Invalid user <sender>`.
 The gateways' fail2ban jail `sshd-invalidusers` bans the station's IP after 5 of those in 24 hours,
 **for 10 years, on all ports**. That includes frpc's port 35735, so the RAC tunnel goes down along

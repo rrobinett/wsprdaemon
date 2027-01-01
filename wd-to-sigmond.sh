@@ -130,6 +130,10 @@ wd_conf_value() {  ### $1 = variable name in wsprdaemon.conf (simple NAME="value
     ### the last literal value: a template line such as REPORTER_GRID="${REPORTER_GRID-<NOT_DEFINED>}" (WWV-2) is not one
     sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -v '^\$' | tail -1
 }
+wd_upload_logins() {   ### the account(s) WD's own uploads log in to gw1/gw2 as, one per line, from wsprdaemon.conf
+    grep -E '^[[:space:]]*(declare[[:space:]]+)?WD_SERVER_USER(_LIST)?=' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null \
+        | sed 's/)[^)]*$//; s/[[:space:]]#.*//' | grep -oE '[A-Za-z0-9._-]+@' | tr -d @ | sort -u
+}
 wd_receiver_field() {   ### $1 = 3 (reporter) or 4 (grid) of the first uncommented RECEIVER_LIST entry, preferring a KA9Q_ receiver
     ### Many confs set neither REPORTER_ID nor REPORTER_GRID: the call and grid live only in RECEIVER_LIST
     ### (N6GN4, 2026-12-06: "KA9Q_4  n4-wspr-pcm.local  N6GN4  DN70ll  NULL").
@@ -970,6 +974,12 @@ cmd_check() {
     log "  INFO  after install, hs-uploader logs in to gw1+gw2 by SFTP as '${login:-<reporter>}' with a key made at install:"
     log "        that account + key must exist on both gateways BEFORE uploads are released, or fail2ban bans this IP on"
     log "        all ports (RAC tunnel too).  post tests the login and holds uploads until it passes."
+    ### K9TRV-2 (2026-12-31) uploaded as K9TRV_2; the gateways also had a K9TRV-2, but it was the RAC tunnel's, with another key
+    local wd_logins; wd_logins=$(wd_upload_logins)
+    if [[ -n ${login} && -n ${wd_logins} ]] && ! grep -qxF "${login}" <<< "${wd_logins}"; then
+        warn "WD uploads as '$(paste -sd' ' - <<< "${wd_logins}")', not '${login}': WD's account and key will not do.  Before handover, give"
+        warn "'${login}' an upload account with WD's key on both gateways (WD-TO-SIGMOND.md, The WD gateway SFTP account)"
+    fi
     ### channels the operator added to WD's radiod conf (HF APRS, SSTV, ...): sigmond's fresh conf has none of them
     if [[ -d ${LEGACY_RADIO} ]]; then report_custom_channels "${LEGACY_RADIO}"; else report_custom_channels /etc/radio; fi
     check_wd_name_users "$(hostname)-status.local (sigmond names it after its radiod instance, normally the host name)"
