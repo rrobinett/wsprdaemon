@@ -518,8 +518,9 @@ carry_psws_key() {   ### $1 = PSWS station id: make WD's key the PSWS key when P
 declare -gr GATEWAYS=(gw1.wsprdaemon.org gw2.wsprdaemon.org)
 declare -gr REGISTER_URL=${REGISTER_URL:-ftp://gw2.wsprdaemon.org/upload}
 REGISTER_WAIT_SECS=${REGISTER_WAIT_SECS:-150}     ### FTP to gw2, on to a WD server, its next pass, back to gw1+gw2
-### The gateways ban an address for an hour after 3 refused logins in 10 minutes, and for 10 YEARS after 5 unknown
-### names in 24 h, on all ports, the RAC tunnel included.  Every refusal here is written down, and no login is tried
+### The gateways ban an address for an hour after 3 refused logins in 10 minutes, unknown names included, and
+### for a day after 3 bans.  Until 2027-01-01 gw1 banned for 10 YEARS, RAC tunnel included, after ONE unknown name (W0CWA-TC-2).  So gw1 is
+### not contacted until gw2 accepts the login and the WD servers have been asked to make the account on both.  Every refusal here is written down, and no login is tried
 ### once there have been 2 in 10 minutes or 3 in 24 h: that leaves room for the one `post` may add.
 declare -gr REFUSALS=${WORK_ROOT}/gateway-refusals
 may_try_login() {   ### $1 = server
@@ -564,9 +565,8 @@ register_gateway_key() {   ### $1 = login, $2 = private key: ask the WD servers 
     rm -rf "${dir}"
     return ${rc}
 }
-ensure_gateway_login() {   ### 0 = gw1 and gw2 take this station's SFTP login with one key (or one does and the other is down)
-    local rid login keys=() srv st key round use bad_srv
-    declare -A state found
+ensure_gateway_login() {   ### 0 = gw1 and gw2 take this station's SFTP login with one key (or gw2 does and gw1 is down)
+    local rid login keys=() st key use="" registered=no gw1=${GATEWAYS[0]} gw2=${GATEWAYS[1]}
     rid=${REPORTER:-$(wd_reporter_id)}; login=${rid//\//_}       ### as hs-uploader logs in: '/' made '_', '-' kept
     [[ ${login} =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$ ]] || { bad "no usable reporter id ('${rid}'): give --reporter"; return 1; }
     log "## the gateways' SFTP login '${login}', which Sigmond uploads with"
@@ -578,52 +578,48 @@ ensure_gateway_login() {   ### 0 = gw1 and gw2 take this station's SFTP login wi
         [[ ${DRY_RUN} == yes ]] && return 0
         keys=("${HOME}/.ssh/id_ed25519")
     fi
-    for round in first second; do
-        use=""; bad_srv=(); found=()
-        for srv in "${GATEWAYS[@]}"; do
-            read -r st key <<< "$(gateway_state "${login}" "${srv}" "${keys[@]}")"
-            state[${srv}]=${st}
-            case ${st} in
-                ready) log "  ${srv}: accepts ${key}" ;;
-                known) log "  ${srv}: knows ${key}, but the account cannot upload" ;;
-                refused) log "  ${srv}: refuses ${login} with every key this station has" ;;
-                silent) log "  ${srv}: no answer" ;;
-                wait) log "  ${srv}: not tried, there were too many refused logins (${REFUSALS})" ;;
-            esac
-            [[ -n ${key} ]] && { use=${use:-${key}}; found[${srv}]=${key}; }
-        done
-        ### one key must do for both: try the second gateway's on the first
-        srv=${GATEWAYS[0]}; key=${found[${GATEWAYS[1]}]:-}
-        if [[ -n ${found[${srv}]:-} && -n ${key} && ${found[${srv}]} != "${key}" ]]; then
-            read -r st _ <<< "$(gateway_state "${login}" "${srv}" "${key}")"
-            log "  ${srv}: ${st} with ${key}, the key ${GATEWAYS[1]} knows"
-            use=${key}; state[${srv}]=${st}
-        fi
-        for srv in "${GATEWAYS[@]}"; do [[ ${state[${srv}]} == ready ]] || bad_srv+=("${srv}"); done
-        [[ ${#bad_srv[@]} == 0 ]] && { ok "gw1 and gw2 accept ${login} with ${use}"; return 0; }
-        if [[ " ${state[*]} " == *" ready "* && " ${state[*]} " != *" known "* && " ${state[*]} " != *" refused "* && " ${state[*]} " != *" wait "* ]]; then
-            warn "${bad_srv[*]} did not answer; the other gateway accepts ${login}, which is enough to upload"; return 0
-        fi
-        if [[ " ${state[*]} " == *" wait "* ]]; then
-            bad "too many refused gateway logins lately: wait an hour (a day, if you then see this again) before trying again"; return 1
-        fi
-        [[ " ${state[*]} " == *" known "* || " ${state[*]} " == *" refused "* ]] \
-            || { bad "neither gateway answers: check this station's network, then run this again"; return 1; }
-        [[ ${round} == second ]] && break
-        use=${use:-${keys[0]}}; keys=("${use}")
+    while :; do
+        read -r st key <<< "$(gateway_state "${login}" "${gw2}" "${keys[@]}")"
+        log_gateway_state "${gw2}" "${st}" "${key}"
+        case ${st} in
+            silent) bad "${gw2} must answer first: check this station's network, or whether its address is banned there, then run this again"; return 1 ;;
+            wait) bad "too many refused gateway logins lately: wait an hour (a day, if you then see this again) before trying again"; return 1 ;;
+        esac
+        use=${key:-${use:-${keys[0]}}}; keys=("${use}")
+        ### WD already uploading as this login is the only other proof that gw1 has the account
+        [[ ${st} == ready ]] && { [[ ${registered} == yes ]] || grep -qxF "${login}" <<< "$(wd_upload_logins)"; } && break
+        [[ ${registered} == yes ]] && { gateway_login_failed "${gw2}" "${login}" "${use}"; return 1; }
         if [[ ${DRY_RUN} == yes ]]; then log "+ would register ${use}.pub for ${login}, wait ${REGISTER_WAIT_SECS} s and test again"; return 0; fi
-        log "  registering ${use}.pub for ${login} with the WD servers"
+        log "  registering ${use}.pub for ${login} with the WD servers, which make or repair the account on both gateways"
         register_gateway_key "${login}" "${use}" || { bad "the registration upload to ${REGISTER_URL} failed"; return 1; }
-        log "  waiting ${REGISTER_WAIT_SECS} s for the account on gw1 and gw2"
+        registered=yes
+        log "  waiting ${REGISTER_WAIT_SECS} s for them"
         sleep "${REGISTER_WAIT_SECS}"
     done
-    use=${use:-${keys[0]}}
-    bad "${bad_srv[*]} still cannot be used by ${login} with ${use}"
+    read -r st key <<< "$(gateway_state "${login}" "${gw1}" "${use}")"
+    log_gateway_state "${gw1}" "${st}" "${key}"
+    case ${st} in
+        ready) ok "gw1 and gw2 accept ${login} with ${use}"; return 0 ;;
+        silent) warn "${gw1} did not answer, so it is down or has banned this station's address: tell the WsprDaemon admin."
+                log "        ${gw2} accepts ${login}, which is enough to upload"; return 0 ;;
+    esac
+    gateway_login_failed "${gw1}" "${login}" "${use}"; return 1
+}
+log_gateway_state() {   ### $1 = server, $2 = state, $3 = key
+    case $2 in
+        ready) log "  $1: accepts $3" ;;
+        known) log "  $1: knows $3, but the account cannot upload" ;;
+        refused) log "  $1: refuses the login with the key(s) offered" ;;
+        silent) log "  $1: no answer" ;;
+        wait) log "  $1: not tried, there were too many refused logins (${REFUSALS})" ;;
+    esac
+}
+gateway_login_failed() {   ### $1 = server, $2 = login, $3 = key
+    bad "$1 cannot be used by $2 with $3"
     log "        If the account exists with another key, the servers do not replace it: an admin must add this one."
-    log "        Send this line to the WsprDaemon admin, with the name ${login}:"
-    sudo -n cat "${use}.pub" 2>/dev/null | sed 's/^/        /' | tee -a "${LOG:-/dev/null}"
+    log "        Send this line to the WsprDaemon admin, with the name $2:"
+    sudo -n cat "$3.pub" 2>/dev/null | sed 's/^/        /' | tee -a "${LOG:-/dev/null}"
     log "        Then run '$0 login' again, once: each refused login counts toward a ban of this address."
-    return 1
 }
 cmd_login() {
     LOG=${WORK_ROOT}/login.log

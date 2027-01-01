@@ -200,11 +200,13 @@ uploaded by FTP (`noisegraphs`), so such a station may never have had one.
 
 Before it stops WsprDaemon, `handover` makes sure both gateways accept the login. `login` does the same at any time.
 
-1. It offers the WD user's keys and the RAC tunnel's key to each gateway, as the name Sigmond will use (the
-   reporter id, with `/` made `_`).
-2. If both accept one key and the account has its `uploads/`, it is done.
-3. Otherwise it sends the public key to the WD servers in a small FTP upload, the way `smd admin rac register` does.
-   A WD server makes the account, or repairs the one that already has that key. The script waits 150 s and tests once more.
+1. It offers the WD user's keys and the RAC tunnel's key to gw2, as the name Sigmond will use (the reporter id, with
+   `/` made `_`).
+2. Unless gw2 accepts one and WD already uploads under that name, it sends the public key to the WD servers in a small
+   FTP upload, the way `smd admin rac register` does. A WD server makes the account on both gateways, or repairs the one
+   that already has that key. The script waits 150 s and tests gw2 again.
+3. Only then does it try gw1. Until 2027-01-01 gw1 banned an address for 10 years after one unknown login
+   name, and W0CWA-TC-2 was banned that way. Both gateways now ban for 1 hour after 3 refusals in 10 minutes.
 4. If a gateway still refuses, `handover` stops. **WsprDaemon keeps running**, and the script prints the line to send to
    the WsprDaemon admin.
 
@@ -218,7 +220,10 @@ Before it stops WsprDaemon, `handover` makes sure both gateways accept the login
 The servers never add a second key to an existing account. They need wsprdaemon_server 2.31.2 or newer: older ones make
 `K9TRV_5` for `K9TRV-5`.
 
-If one gateway accepts the login and the other does not answer at all, `handover` goes on with a warning.
+If gw2 accepts the login and gw1 does not answer at all, `handover` goes on with a warning. That can also mean gw1 has
+banned the address. If gw2 does not answer, it stops.
+
+This does not change how WsprDaemon uploads: WD uses SFTP only when `WD_SERVER_USER_LIST` is set in `wsprdaemon.conf`.
 
 Refused logins count toward the bans described below. The script records each one in `~/wd-to-sigmond/gateway-refusals`
 and stops trying after 2 in 10 minutes or 3 in a day.
@@ -229,8 +234,8 @@ tunnel's account, with another key. `check` tells you when the names differ. The
 ### What happens without it
 
 Without it (VK5ARG, 2026-11-14/15): every upload is an sshd `Invalid user <sender>`.
-The gateways' fail2ban jail `sshd-invalidusers` bans the station's IP after 5 of those in 24 hours,
-**for 10 years, on all ports**. That includes frpc's port 35735, so the RAC tunnel goes down along
+The gateways ban the station's IP for 1 hour after 3 of those in 10 minutes, and for a day after 3 bans. Until 2027-01-01
+it was **10 years, on all ports**, and addresses banned before then still are. That included frpc's port 35735, so the RAC tunnel goes down along
 with the uploads. The station still shows `wd-remote-access` as running, and frps logs a clean
 `client exit success`, so it looks like the problem is on the station. It isn't: the spots
 queue locally and nothing reaches wsprnet.
