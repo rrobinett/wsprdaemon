@@ -21,7 +21,8 @@ own tunnel has been set up and works, `rac` retires the WD tunnel (see
 |---|---|
 | `check` | Read-only. Is this station a candidate (Debian 12/13 and Ubuntu 22.04/24.04/26.04 pass; a newer Debian or Ubuntu gets a warning, anything else a FAIL), and what will not carry over (MERG_ receivers, WWV/GRAPE, missing python3.11-dev), and lists the station's own radiod channels that `post` will carry over. Warns about station scripts that still poll radiod as `hf.local` (see [Station scripts that use hf.local](#station-scripts-that-use-hflocal)). Finds the RAC tunnel in either form, `wd-remote-access@gw*` or the legacy `wd-remote-access.service`. |
 | `bundle` | Captures the revert bundle under `~/wd-to-sigmond/bundle-*`. Read-only for the running stack. |
-| `handover` | Stops and disables the WsprDaemon stack, which frees the RX888. |
+| `login` | Gets the station a working SFTP upload login on gw1 and gw2 (see [The WD gateway SFTP account](#the-wd-gateway-sftp-account)). WsprDaemon keeps running. `handover` does this first, so running it yourself is optional. |
+| `handover` | Gets the gateway login as `login` does, and stops there if it cannot. Then stops and disables the WsprDaemon stack, which frees the RX888. |
 | `prep` | Moves legacy radiod confs out of Sigmond's way and masks their `radiod@` units (Sigmond's install would otherwise re-enable them), removes WD's host tuning (wd-cpu-freq, wd-resctrl, wd-irq-affinity) and resets the CPU clock limits to the hardware range, handles WD's systemd manager CPUAffinity, installs python3.11-dev on Ubuntu 22.04, and installs libsystemd-dev + pkg-config (systemd-python builds against them). |
 | `install` | Clones and installs Sigmond, then `smd bringup wd`. If wsprdaemon.conf recorded WWV, it also installs hamsci-physics and hf-timestd (see [PSWS / GRAPE](#psws--grape)). HFDL carries over only if WD was running it, and never on a Ryzen 5 5500U, which has too little CPU for it beside WSPR and FT8: `install` disables `hfdl-recorder` there. |
 | `post` | The fixes KJ6MKI needed after bring-up (listed below). Stages kernel isolation. Carries the station's own radiod channels into Sigmond's radiod conf. |
@@ -190,15 +191,44 @@ smd psws verify      # live login as the station id (no upload)
 
 hs-uploader's `wspr-wsprdaemon` pipeline sends each cycle's WSPR and FT spots as a tar to
 `gw1.wsprdaemon.org` and `gw2.wsprdaemon.org` by SFTP, logging in as its `sender` (the reporter)
-with the `[identity]` key: WD's own key when gw1 knows it (`post` step 11), else the one Sigmond made
+with the `[identity]` key: WD's own key or the RAC tunnel's, whichever gw1 knows (`post` step 11), else the one Sigmond made
 at install. That account must exist on **both** gateways,
 in the `sftponly` group, with that key, before uploads are released. WsprDaemon 3.3 and older
 uploaded by FTP (`noisegraphs`), so such a station may never have had one.
 
-The name must match too. WD may have uploaded under another one: K9TRV-2 (2026-12-31) uploaded as `K9TRV_2`, and the
-gateways' `K9TRV-2` was a leftover of the RAC tunnel with a different key. `check` warns when the names differ.
+### `handover` sets it up
 
-What happens without it (VK5ARG, 2026-11-14/15): every upload is an sshd `Invalid user <sender>`.
+Before it stops WsprDaemon, `handover` makes sure both gateways accept the login. `login` does the same at any time.
+
+1. It offers the WD user's keys and the RAC tunnel's key to each gateway, as the name Sigmond will use (the
+   reporter id, with `/` made `_`).
+2. If both accept one key and the account has its `uploads/`, it is done.
+3. Otherwise it sends the public key to the WD servers in a small FTP upload, the way `smd admin rac register` does.
+   A WD server makes the account, or repairs the one that already has that key. The script waits 150 s and tests once more.
+4. If a gateway still refuses, `handover` stops. **WsprDaemon keeps running**, and the script prints the line to send to
+   the WsprDaemon admin.
+
+| Station | Key it ends up with |
+|---|---|
+| The account exists and uploads work | the one the gateways already accept |
+| The account was made for the RAC tunnel (K9TRV-5) | the RAC key; the server adds the upload rights |
+| No account | the WD user's key (one is made if there is none) |
+| The account has only keys this station does not hold (reinstalled) | none: an admin must add the key |
+
+The servers never add a second key to an existing account. They need wsprdaemon_server 2.31.2 or newer: older ones make
+`K9TRV_5` for `K9TRV-5`.
+
+If one gateway accepts the login and the other does not answer at all, `handover` goes on with a warning.
+
+Refused logins count toward the bans described below. The script records each one in `~/wd-to-sigmond/gateway-refusals`
+and stops trying after 2 in 10 minutes or 3 in a day.
+
+WD may upload under another name: K9TRV-2 (2026-12-31) uploaded as `K9TRV_2`, and the gateways' `K9TRV-2` was the RAC
+tunnel's account, with another key. `check` tells you when the names differ. The old account is simply not used any more.
+
+### What happens without it
+
+Without it (VK5ARG, 2026-11-14/15): every upload is an sshd `Invalid user <sender>`.
 The gateways' fail2ban jail `sshd-invalidusers` bans the station's IP after 5 of those in 24 hours,
 **for 10 years, on all ports**. That includes frpc's port 35735, so the RAC tunnel goes down along
 with the uploads. The station still shows `wd-remote-access` as running, and frps logs a clean

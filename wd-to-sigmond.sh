@@ -11,6 +11,7 @@
 #   wd-to-sigmond.sh check                 read-only: is this station a candidate, and what will not carry over
 #                                          (incl. station scripts and cron jobs that poll WD's radiod as hf.local)
 #   wd-to-sigmond.sh bundle                capture the revert bundle (read-only for the running stack)
+#   wd-to-sigmond.sh login                 get this station an SFTP upload login on gw1+gw2 (handover runs it first)
 #   wd-to-sigmond.sh handover              stop + disable the WsprDaemon stack; the RX888 is then free
 #   wd-to-sigmond.sh prep                  remove WD's host tuning so it cannot fight sigmond
 #   wd-to-sigmond.sh install [opts]        clone + install sigmond, then `smd bringup` (no sigmond-rac)
@@ -418,6 +419,12 @@ wd_user_keys() {   ### the WD user's private keys that need no passphrase, one p
         [[ -f ${k} ]] && ssh-keygen -y -P "" -f "${k}" >/dev/null 2>&1 && echo "${k}"
     done
 }
+### The RAC registrar made many stations' gateway accounts, with the RAC tunnel's key and no other (K9TRV-4, K9TRV-5).
+declare -gr RAC_KEY=${RAC_KEY:-/etc/wd-remote-access/id_ed25519}
+gateway_keys() {   ### the keys gw1/gw2 may know this station by, one per line, in the order they are offered
+    wd_user_keys
+    sudo -n ssh-keygen -y -P "" -f "${RAC_KEY}" >/dev/null 2>&1 && echo "${RAC_KEY}"
+}
 accepted_key() {   ### $1 = login@server, then the keys to offer in order; prints the one that logged in.  1 = none did
     local dest=$1 k out args=(); shift
     for k in "$@"; do args+=(-i "${k}"); done
@@ -459,24 +466,24 @@ sys.stdout.write(text[:m.start()] + sec + text[m.end():])' "$1" > "${tmp}"; then
     fi
     rm -f "${tmp}"
 }
-carry_wd_gateway_key() {   ### use the WD user's key for gw1/gw2 when they know it and not the new one
+carry_wd_gateway_key() {   ### use the WD user's key, or the RAC key, for gw1/gw2 when they know it and not the new one
     local line key login servers srv got name keys=()
     line=$(wd_tar_uploads | head -1)
     [[ -n ${line} ]] || return 0
     read -r key login servers <<< "${line}"
     ### another name than the install's: a choice already made, by the operator or by an earlier run of this
     case ${key##*/} in id_ed25519_host|id_ed25519) ;; *) return 0 ;; esac
-    mapfile -t keys < <(wd_user_keys)
+    mapfile -t keys < <(gateway_keys)
     [[ ${#keys[@]} -gt 0 ]] || return 0
     srv=${servers%% *}
     sudo -n test -f "${key}" && keys=("${key}" "${keys[@]}")
     got=$(accepted_key "${login}@${srv}" "${keys[@]}") || return 0      ### check_wd_sftp reports it
     [[ ${got} == "${key}" ]] && return 0
-    name=${got##*/}_wsprdaemon
+    name=${got##*/}_wsprdaemon; [[ ${got} == "${RAC_KEY}" ]] && name=${got##*/}_rac
     if install_uploader_key "${got}" "${name}" && set_identity_key "${HSU_KEYS}/${name}"; then
-        ok "${srv} knows WD's own ${got}: hs-uploader now logs in with a copy, ${name}"
+        ok "${srv} knows this station by ${got}: hs-uploader now logs in with a copy, ${name}"
     else
-        bad "${srv} knows WD's own ${got}, but it could not be installed for hs-uploader"
+        bad "${srv} knows this station by ${got}, but it could not be installed for hs-uploader"
     fi
 }
 carry_psws_key() {   ### $1 = PSWS station id: make WD's key the PSWS key when PSWS knows it and not the new one
@@ -501,6 +508,128 @@ carry_psws_key() {   ### $1 = PSWS station id: make WD's key the PSWS key when P
     else
         bad "PSWS knows WD's own ${got}, but it could not be installed as ${host}"
     fi
+}
+### ---------------------------------------------------------------- the gateway login, before WD is stopped
+### Sigmond uploads only by SFTP, as the reporter id, so gw1 and gw2 need an account of that name with a key this
+### station holds.  Most WD stations never had one: they upload by FTP, or by SFTP under another name (K9TRV_4).
+### A WD server makes the account when an upload carries client_upload_info.txt (wsprdaemon_server.py
+### maybe_provision_sftp, 2.31.2 or newer: older ones turn the '-' of K9TRV-5 into '_').  It never gives an existing
+### account a second key, so a station whose account the RAC registrar made registers its RAC key.
+declare -gr GATEWAYS=(gw1.wsprdaemon.org gw2.wsprdaemon.org)
+declare -gr REGISTER_URL=${REGISTER_URL:-ftp://gw2.wsprdaemon.org/upload}
+REGISTER_WAIT_SECS=${REGISTER_WAIT_SECS:-150}     ### FTP to gw2, on to a WD server, its next pass, back to gw1+gw2
+### The gateways ban an address for an hour after 3 refused logins in 10 minutes, and for 10 YEARS after 5 unknown
+### names in 24 h, on all ports, the RAC tunnel included.  Every refusal here is written down, and no login is tried
+### once there have been 2 in 10 minutes or 3 in 24 h: that leaves room for the one `post` may add.
+declare -gr REFUSALS=${WORK_ROOT}/gateway-refusals
+may_try_login() {   ### $1 = server
+    local now; now=$(date +%s)
+    awk -v s="$1" -v now="${now}" '$2 == s && now - $1 < 86400 { d++; if (now - $1 < 600) m++ }
+        END { exit (d >= 3 || m >= 2) }' "${REFUSALS}" 2>/dev/null || [[ ! -e ${REFUSALS} ]]
+}
+gateway_state() {   ### $1 = login, $2 = server, then the keys to offer, all in ONE connection.  Prints "<state> [<key>]":
+    ### ready = SFTP works and uploads/ is there; known = the account has this key but cannot upload; refused; silent = no answer; wait = see above
+    local login=$1 srv=$2 k out rc try args=(); shift 2
+    may_try_login "${srv}" || { echo wait; return; }
+    for k in "$@"; do args+=(-i "${k}"); done
+    for (( try=1; try<=WD_SFTP_TRIES; try++ )); do
+        (( try == 1 )) || sleep "${WD_SFTP_RETRY_SECS}"
+        rc=0
+        out=$(echo "cd uploads" | sudo -n sftp -v -b - -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null "${args[@]}" "${login}@${srv}" 2>&1) || rc=$?
+        k=$(sed -n 's/.*Server accepts key: \([^ ]*\) .*/\1/p' <<< "${out}" | tail -1)
+        [[ ${rc} == 0 && -n ${k} ]] && { echo "ready ${k}"; return; }
+        [[ -n ${k} && ${out} == *"Authenticated to "* ]] && { echo "known ${k}"; return; }
+        if [[ ${out} == *"Permission denied ("* || ${out} == *"Too many authentication failures"* ]]; then
+            echo "$(date +%s) ${srv} ${login}" >> "${REFUSALS}"
+            echo refused; return
+        fi
+    done
+    echo silent
+}
+register_gateway_key() {   ### $1 = login, $2 = private key: ask the WD servers to make or repair the account
+    local login=$1 pub dir tar rc=0
+    ### the .pub line as it stands: the gateways identify a RAC client by the whole line, comment included
+    pub=$(sudo -n cat "$2.pub" 2>/dev/null | head -1)
+    [[ -n ${pub} ]] || pub=$(sudo -n ssh-keygen -y -P "" -f "$2") || return 1
+    dir=$(mktemp -d) || return 1
+    mkdir "${dir}/wsprdaemon"
+    printf 'CLIENT_VERSION=4.0\nUPLOADS_WSPRNET_LINE_FORMAT_VERSION=1\nUPLOADS_WSPRDAEMON_SPOT_LINE_FORMAT_VERSION=3\nSIGNAL_LEVEL_UPLOAD=yes\n' \
+        > "${dir}/wsprdaemon/uploads_config.txt"
+    printf 'reporter_id=%s\nssh_public_key=%s\n' "${login}" "${pub}" > "${dir}/wsprdaemon/client_upload_info.txt"
+    tar=${login}_$(date -u +%y%m%d_%H%M_%S).tbz
+    tar -cjf "${dir}/${tar}" -C "${dir}" wsprdaemon \
+        && curl -sS --connect-timeout 20 --max-time 60 -T "${dir}/${tar}" \
+            --user "${SIGNAL_LEVEL_FTP_LOGIN-noisegraphs}:${SIGNAL_LEVEL_FTP_PASSWORD-xahFie6g}" "${REGISTER_URL}/${tar}" || rc=1
+    rm -rf "${dir}"
+    return ${rc}
+}
+ensure_gateway_login() {   ### 0 = gw1 and gw2 take this station's SFTP login with one key (or one does and the other is down)
+    local rid login keys=() srv st key round use bad_srv
+    declare -A state found
+    rid=${REPORTER:-$(wd_reporter_id)}; login=${rid//\//_}       ### as hs-uploader logs in: '/' made '_', '-' kept
+    [[ ${login} =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$ ]] || { bad "no usable reporter id ('${rid}'): give --reporter"; return 1; }
+    log "## the gateways' SFTP login '${login}', which Sigmond uploads with"
+    mapfile -t keys < <(gateway_keys)
+    if [[ ${#keys[@]} == 0 ]]; then
+        [[ ! -e ${HOME}/.ssh/id_ed25519 ]] || { bad "${HOME}/.ssh/id_ed25519 cannot be used without a passphrase, and there is no other key"; return 1; }
+        mkdir -p "${HOME}/.ssh" && chmod 700 "${HOME}/.ssh"
+        run ssh-keygen -q -t ed25519 -N "" -C "$(id -un)@$(hostname)" -f "${HOME}/.ssh/id_ed25519" || { bad "ssh-keygen failed"; return 1; }
+        [[ ${DRY_RUN} == yes ]] && return 0
+        keys=("${HOME}/.ssh/id_ed25519")
+    fi
+    for round in first second; do
+        use=""; bad_srv=(); found=()
+        for srv in "${GATEWAYS[@]}"; do
+            read -r st key <<< "$(gateway_state "${login}" "${srv}" "${keys[@]}")"
+            state[${srv}]=${st}
+            case ${st} in
+                ready) log "  ${srv}: accepts ${key}" ;;
+                known) log "  ${srv}: knows ${key}, but the account cannot upload" ;;
+                refused) log "  ${srv}: refuses ${login} with every key this station has" ;;
+                silent) log "  ${srv}: no answer" ;;
+                wait) log "  ${srv}: not tried, there were too many refused logins (${REFUSALS})" ;;
+            esac
+            [[ -n ${key} ]] && { use=${use:-${key}}; found[${srv}]=${key}; }
+        done
+        ### one key must do for both: try the second gateway's on the first
+        srv=${GATEWAYS[0]}; key=${found[${GATEWAYS[1]}]:-}
+        if [[ -n ${found[${srv}]:-} && -n ${key} && ${found[${srv}]} != "${key}" ]]; then
+            read -r st _ <<< "$(gateway_state "${login}" "${srv}" "${key}")"
+            log "  ${srv}: ${st} with ${key}, the key ${GATEWAYS[1]} knows"
+            use=${key}; state[${srv}]=${st}
+        fi
+        for srv in "${GATEWAYS[@]}"; do [[ ${state[${srv}]} == ready ]] || bad_srv+=("${srv}"); done
+        [[ ${#bad_srv[@]} == 0 ]] && { ok "gw1 and gw2 accept ${login} with ${use}"; return 0; }
+        if [[ " ${state[*]} " == *" ready "* && " ${state[*]} " != *" known "* && " ${state[*]} " != *" refused "* && " ${state[*]} " != *" wait "* ]]; then
+            warn "${bad_srv[*]} did not answer; the other gateway accepts ${login}, which is enough to upload"; return 0
+        fi
+        if [[ " ${state[*]} " == *" wait "* ]]; then
+            bad "too many refused gateway logins lately: wait an hour (a day, if you then see this again) before trying again"; return 1
+        fi
+        [[ " ${state[*]} " == *" known "* || " ${state[*]} " == *" refused "* ]] \
+            || { bad "neither gateway answers: check this station's network, then run this again"; return 1; }
+        [[ ${round} == second ]] && break
+        use=${use:-${keys[0]}}; keys=("${use}")
+        if [[ ${DRY_RUN} == yes ]]; then log "+ would register ${use}.pub for ${login}, wait ${REGISTER_WAIT_SECS} s and test again"; return 0; fi
+        log "  registering ${use}.pub for ${login} with the WD servers"
+        register_gateway_key "${login}" "${use}" || { bad "the registration upload to ${REGISTER_URL} failed"; return 1; }
+        log "  waiting ${REGISTER_WAIT_SECS} s for the account on gw1 and gw2"
+        sleep "${REGISTER_WAIT_SECS}"
+    done
+    use=${use:-${keys[0]}}
+    bad "${bad_srv[*]} still cannot be used by ${login} with ${use}"
+    log "        If the account exists with another key, the servers do not replace it: an admin must add this one."
+    log "        Send this line to the WsprDaemon admin, with the name ${login}:"
+    sudo -n cat "${use}.pub" 2>/dev/null | sed 's/^/        /' | tee -a "${LOG:-/dev/null}"
+    log "        Then run '$0 login' again, once: each refused login counts toward a ban of this address."
+    return 1
+}
+cmd_login() {
+    LOG=${WORK_ROOT}/login.log
+    log "### login — an SFTP upload login on gw1 and gw2 for this station (WsprDaemon keeps running)"
+    ensure_gateway_login || { log "LOGIN not ready (above)"; return 1; }
+    log "LOGIN OK"
 }
 hold_uploads_if_released() {   ### a released sink keeps the uploader failing logins, i.e. walking toward the ban
     "${SMD}" sink status 2>&1 | strip_ansi | grep -q 'site sink: upload' || return 0
@@ -989,15 +1118,12 @@ cmd_check() {
     [[ -n ${tunnels} ]] && ok "RAC tunnels running (kept throughout): ${tunnels}" || warn "no wd-remote-access tunnel running: you may lose remote access"
     ### Sigmond's hs-uploader sends WSPR/FT spots to gw1/gw2 by SFTP as the reporter; WD <= 3.3 used FTP and has no account
     local login=${rid//\//_}   ### hs-uploader logs in as its call with '/' made '_', never as the tar 'sender'
-    log "  INFO  after install, hs-uploader logs in to gw1+gw2 by SFTP as '${login:-<reporter>}' with a key made at install:"
-    log "        that account + key must exist on both gateways BEFORE uploads are released, or fail2ban bans this IP on"
-    log "        all ports (RAC tunnel too).  post tests the login and holds uploads until it passes."
+    log "  INFO  Sigmond uploads to gw1+gw2 by SFTP as '${login:-<reporter>}'.  handover gets that login working before it"
+    log "        stops WD, and stops there if it cannot ('$0 login' does only that, at any time)"
     ### K9TRV-2 (2026-12-31) uploaded as K9TRV_2; the gateways also had a K9TRV-2, but it was the RAC tunnel's, with another key
     local wd_logins; wd_logins=$(wd_upload_logins)
-    if [[ -n ${login} && -n ${wd_logins} ]] && ! grep -qxF "${login}" <<< "${wd_logins}"; then
-        warn "WD uploads as '$(paste -sd' ' - <<< "${wd_logins}")', not '${login}': WD's account and key will not do.  Before handover, give"
-        warn "'${login}' an upload account with WD's key on both gateways (WD-TO-SIGMOND.md, The WD gateway SFTP account)"
-    fi
+    [[ -n ${login} && -n ${wd_logins} ]] && ! grep -qxF "${login}" <<< "${wd_logins}" \
+        && log "  INFO  WD's own uploads log in as '$(paste -sd' ' - <<< "${wd_logins}")'; that account is not used after the conversion"
     ### channels the operator added to WD's radiod conf (HF APRS, SSTV, ...): sigmond's fresh conf has none of them
     if [[ -d ${LEGACY_RADIO} ]]; then report_custom_channels "${LEGACY_RADIO}"; else report_custom_channels /etc/radio; fi
     check_wd_name_users "$(hostname)-status.local (sigmond names it after its radiod instance, normally the host name)"
@@ -1084,6 +1210,7 @@ cmd_bundle() {
 cmd_handover() {
     need_bundle; LOG=${BUNDLE}/handover.log
     log "### handover — stop and disable the WsprDaemon stack (bundle ${BUNDLE})"
+    ensure_gateway_login || die "no working upload login on the gateways (above): WsprDaemon was NOT stopped"
     confirm "Stop and disable WsprDaemon on $(hostname)? Spots stop until sigmond is up." || die "not confirmed"
     local u
     ### supervisor first (its ExecStop kills its own children), radiod last
@@ -1763,6 +1890,7 @@ mkdir -p "${WORK_ROOT}"
 case ${CMD} in
     check)    cmd_check ;;
     bundle)   cmd_bundle ;;
+    login)    cmd_login ;;
     handover) cmd_handover ;;
     prep)     cmd_prep ;;
     install)  cmd_install ;;
