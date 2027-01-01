@@ -205,8 +205,8 @@ Before it stops WsprDaemon, `handover` makes sure both gateways accept the login
 2. Unless gw2 accepts one and WD already uploads under that name, it sends the public key to the WD servers in a small
    FTP upload, the way `smd admin rac register` does. A WD server makes the account on both gateways, or repairs the one
    that already has that key. The script waits 150 s and tests gw2 again.
-3. Only then does it try gw1. **gw1 bans an address for 10 years after one unknown login name** (gw2 after 5), so never
-   try a login there by hand before the account exists. W0CWA-TC-2 was banned that way on 2027-01-01.
+3. Only then does it try gw1. Until 2027-01-01 gw1 banned an address for 10 years after one unknown login
+   name, and W0CWA-TC-2 was banned that way. Both gateways now ban for 1 hour after 3 refusals in 10 minutes.
 4. If a gateway still refuses, `handover` stops. **WsprDaemon keeps running**, and the script prints the line to send to
    the WsprDaemon admin.
 
@@ -234,8 +234,8 @@ tunnel's account, with another key. `check` tells you when the names differ. The
 ### What happens without it
 
 Without it (VK5ARG, 2026-11-14/15): every upload is an sshd `Invalid user <sender>`.
-The gateways' fail2ban jail `sshd-invalidusers` bans the station's IP after 5 of those in 24 hours (on gw1, after one),
-**for 10 years, on all ports**. That includes frpc's port 35735, so the RAC tunnel goes down along
+The gateways ban the station's IP for 1 hour after 3 of those in 10 minutes, and for a day after 3 bans. Until 2027-01-01
+it was **10 years, on all ports**, and addresses banned before then still are. That included frpc's port 35735, so the RAC tunnel goes down along
 with the uploads. The station still shows `wd-remote-access` as running, and frps logs a clean
 `client exit success`, so it looks like the problem is on the station. It isn't: the spots
 queue locally and nothing reaches wsprnet.

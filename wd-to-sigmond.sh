@@ -518,8 +518,8 @@ carry_psws_key() {   ### $1 = PSWS station id: make WD's key the PSWS key when P
 declare -gr GATEWAYS=(gw1.wsprdaemon.org gw2.wsprdaemon.org)
 declare -gr REGISTER_URL=${REGISTER_URL:-ftp://gw2.wsprdaemon.org/upload}
 REGISTER_WAIT_SECS=${REGISTER_WAIT_SECS:-150}     ### FTP to gw2, on to a WD server, its next pass, back to gw1+gw2
-### The gateways ban an address for an hour after 3 refused logins in 10 minutes, and for 10 YEARS, on all ports, the
-### RAC tunnel included, after unknown names: gw2 after 5 in 24 h, gw1 after ONE (W0CWA-TC-2, 2027-01-01).  So gw1 is
+### The gateways ban an address for an hour after 3 refused logins in 10 minutes, unknown names included, and
+### for a day after 3 bans.  Until 2027-01-01 gw1 banned for 10 YEARS, RAC tunnel included, after ONE unknown name (W0CWA-TC-2).  So gw1 is
 ### not contacted until gw2 accepts the login and the WD servers have been asked to make the account on both.  Every refusal here is written down, and no login is tried
 ### once there have been 2 in 10 minutes or 3 in 24 h: that leaves room for the one `post` may add.
 declare -gr REFUSALS=${WORK_ROOT}/gateway-refusals
