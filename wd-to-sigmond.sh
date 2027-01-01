@@ -35,11 +35,11 @@
 #   --grid LOCATOR     default: REPORTER_GRID from wsprdaemon.conf
 #   --callsign CALL    default: the reporter id up to the first '/' or '-'
 #   --yes              no prompts
+#   --sigmond-ref REF  sigmond tag or branch to install (default: the newest blessed release).  A tag installs every
+#                      component at that release's commits; a branch, such as main, at the newest of each.
 #
 # post options:
 #   --manifest FILE    align to, and record, the release candidate FILE describes, not the newest blessed release.
-#                      install clones sigmond main: against the blessed release every newer component is left as it
-#                      is but reported as drift.
 #
 # Global options:  --bundle DIR (default: newest ~/wd-to-sigmond/bundle-*)   --dry-run   --yes
 #
@@ -68,6 +68,7 @@ BUNDLE=""
 PROFILE=wd
 REPORTER="" GRID="" CALLSIGN=""
 MANIFEST=""
+SIGMOND_REF=""
 RC=0
 
 ### ---------------------------------------------------------------- helpers
@@ -1226,13 +1227,44 @@ finish_hf_timestd() {   ### the first `smd install hf-timestd` stops half way; c
     ### hf-timestd's installer defers phases 5-8 when there is no config ("re-run to install systemd units + start
     ### services"), and config init does not rerun it.  K6FOD (2026-12-15) was left with no metrology channels and no
     ### HPPS refclock in chrony, so timestd-chrony-monitor failed every 5 minutes.
-    local conf=/etc/hf-timestd/timestd-config.toml
-    run sg sigmond -c "${SMD} install hf-timestd --yes" || warn "hf-timestd's second install pass failed: read ${LOG}"
+    local conf=/etc/hf-timestd/timestd-config.toml rl; rl=$(release_list_args)
+    run sg sigmond -c "${SMD} install hf-timestd --yes ${rl}" || warn "hf-timestd's second install pass failed: read ${LOG}"
     ### the template's "rtp" profile turns metrology, L2 calibration and fusion OFF, which sigmond expects on
     run sudo -n "${SIGMOND_BASE}/hf-timestd/venv/bin/python3" -m hf_timestd profile set full --config "${conf}" \
         || warn "could not set hf-timestd's service profile to full in ${conf}"
     run sudo -n systemctl restart chrony    ### chronyd reads refclocks only at start
     run sg sigmond -c "${SMD} start hf-timestd" || warn "hf-timestd did not fully start: smd status"
+}
+
+### The newest blessed release: GitHub's "latest" is the newest one that is neither draft nor prerelease, which is what
+### `smd align` takes for blessed.  Main runs ahead of it: K9TRV-exp (2026-12-28) got main's freeze commit, which the
+### next align called "diverged from the pin", and six components newer than the release, which align leaves as drift.
+blessed_sigmond_tag() {
+    local url
+    url=$(curl -fsS -m 30 -o /dev/null -w '%{redirect_url}' https://github.com/HamSCI/sigmond/releases/latest) || return 1
+    [[ ${url} =~ /releases/tag/(v[0-9]+(\.[0-9]+)+)$ ]] && echo "${BASH_REMATCH[1]}"
+}
+clone_sigmond() {   ### a fresh clone at SIGMOND_REF, or nothing left behind
+    local dir=${SIGMOND_BASE}/sigmond ref=${SIGMOND_REF}
+    if [[ -z ${ref} ]]; then
+        ref=$(blessed_sigmond_tag) || die "cannot learn sigmond's newest release from github.com: rerun install, or pass --sigmond-ref TAG"
+        log "newest blessed sigmond release: ${ref}"
+    fi
+    run sudo -n mkdir -p "${SIGMOND_BASE}"
+    run sudo -n chown "$(id -un)" "${SIGMOND_BASE}"
+    ### A clone that stopped half way must not read as "already cloned" on the rerun: clone beside it, then move
+    run rm -rf "${dir}.new"
+    run git clone https://github.com/HamSCI/sigmond "${dir}.new" || die "cannot clone sigmond: rerun install"
+    run git -C "${dir}.new" -c advice.detachedHead=false checkout "${ref}" || die "sigmond has no ${ref}"
+    run mv "${dir}.new" "${dir}"
+}
+### "--release-list FILE" when sigmond's checkout sits on a release tag, so smd installs that release's commits; nothing
+### on a branch (--sigmond-ref main, or a clone an older run of this script made).
+release_list_args() {
+    local dir=${SIGMOND_BASE}/sigmond
+    git -C "${dir}" describe --exact-match --tags --match 'v[0-9]*' HEAD >/dev/null 2>&1 || return 0
+    [[ -r ${dir}/release/components.toml ]] && echo "--release-list ${dir}/release/components.toml"
+    return 0
 }
 
 cmd_install() {
@@ -1243,9 +1275,7 @@ cmd_install() {
     [[ -n ${REPORTER} && -n ${GRID} ]] || die "reporter/grid unknown: pass --reporter and --grid"
     log "### install — sigmond for reporter ${REPORTER}, grid ${GRID}, callsign ${CALLSIGN}, profile ${PROFILE}"
     if [[ ! -d ${SIGMOND_BASE}/sigmond/.git ]]; then
-        run sudo -n mkdir -p "${SIGMOND_BASE}"
-        run sudo -n chown "$(id -un)" "${SIGMOND_BASE}"
-        run git clone https://github.com/HamSCI/sigmond "${SIGMOND_BASE}/sigmond"
+        clone_sigmond
     else
         log "sigmond already cloned; leaving it as is"
     fi
@@ -1262,6 +1292,8 @@ cmd_install() {
     ### the prompt sits behind `tee` looking like a hang (N6GN5 2026-12-07). The antenna description WD's radiod
     ### advertised is carried over just below.
     local args=(bringup "${PROFILE}" --reporter "${REPORTER}" --grid "${GRID}" --callsign "${CALLSIGN}" --skip-hardware-check --non-interactive)
+    local rl; rl=$(release_list_args)
+    args+=(${rl})
     [[ ${DRY_RUN} == yes ]] && args+=(--dry-run)
     log "+ SIGMOND_NO_RAC=1 smd ${args[*]}   (can take up to an hour: radiod plans its FFTs first)"
     sg sigmond -c "SIGMOND_NO_RAC=1 ${SMD} $(printf '%q ' "${args[@]}")" 2>&1 | tee -a "${LOG}"
@@ -1272,8 +1304,8 @@ cmd_install() {
     if wd_recorded_wwv; then
         log "wsprdaemon.conf recorded WWV: adding hf-timestd"
         ### hf-timestd depends on hamsci-physics (editable path dep): install it first (KJ6MKI 2026-11-12)
-        run sg sigmond -c "${SMD} install hamsci-physics --yes" || warn "hamsci-physics install failed: read ${LOG}"
-        run sg sigmond -c "${SMD} install hf-timestd --yes" || warn "hf-timestd install failed: read ${LOG}"
+        run sg sigmond -c "${SMD} install hamsci-physics --yes ${rl}" || warn "hamsci-physics install failed: read ${LOG}"
+        run sg sigmond -c "${SMD} install hf-timestd --yes ${rl}" || warn "hf-timestd install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init hf-timestd --non-interactive" || warn "hf-timestd config init failed"
         run sg sigmond -c "${SMD} config init hamsci-physics --non-interactive" || warn "hamsci-physics config init failed (grape-psws stays unrendered without it)"
         finish_hf_timestd
@@ -1283,7 +1315,7 @@ cmd_install() {
     ### 2026-12-15, "Failed to determine user credentials").  Install and configure it for real.
     if systemctl is-enabled -q station-web.service 2>/dev/null && ! id -u stationweb >/dev/null 2>&1; then
         log "station-web is enabled but was never set up: installing it"
-        run sg sigmond -c "${SMD} install station-web --yes" || warn "station-web install failed: read ${LOG}"
+        run sg sigmond -c "${SMD} install station-web --yes ${rl}" || warn "station-web install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init station-web --non-interactive" || warn "station-web config init failed"
         run sudo -n systemctl reset-failed station-web.service station-web@default.service
         run sg sigmond -c "${SMD} start station-web" || warn "station-web did not start: journalctl -u station-web@default"
@@ -1300,7 +1332,7 @@ cmd_install() {
         fi
     elif grep -qE '^hfdl\.service .*(enabled=enabled|active=active)' "${BUNDLE}/unit-state.txt"; then
         log "the station ran dumphfdl (hfdl.service): adding hfdl-recorder, instance ${REPORTER}"
-        run sg sigmond -c "${SMD} install hfdl-recorder --yes" || warn "hfdl-recorder install failed: read ${LOG}"
+        run sg sigmond -c "${SMD} install hfdl-recorder --yes ${rl}" || warn "hfdl-recorder install failed: read ${LOG}"
         run sg sigmond -c "${SMD} config init hfdl-recorder --non-interactive" || warn "hfdl-recorder config init failed"
         ### nothing else starts it: bring-up has already run (K6FOD: "enabled in topology, but not running")
         run sg sigmond -c "${SMD} start hfdl-recorder" || warn "hfdl-recorder did not start: read ${LOG}"
@@ -1755,6 +1787,7 @@ while [[ $# -gt 0 ]]; do
         --grid)     GRID=$2; shift 2 ;;
         --callsign) CALLSIGN=$2; shift 2 ;;
         --manifest) MANIFEST=$2; shift 2 ;;
+        --sigmond-ref) SIGMOND_REF=$2; shift 2 ;;
         --check)    RESTORE_CHECK=--check; shift ;;
         *) echo "unknown option $1"; exit 2 ;;
     esac

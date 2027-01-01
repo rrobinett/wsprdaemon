@@ -44,7 +44,16 @@ Typical run:
 ```
 
 `install` options: `--profile NAME` (default `wd`), `--reporter ID`, `--grid LOCATOR`,
-`--callsign CALL`, `--yes`. Global options: `--bundle DIR`, `--dry-run`, `--yes`.
+`--callsign CALL`, `--sigmond-ref REF`, `--yes`. Global options: `--bundle DIR`, `--dry-run`, `--yes`.
+
+`install` takes the newest blessed Sigmond release and installs every component at that release's
+commits, as Sigmond's own bare-metal guide does. `--sigmond-ref vX.Y` names another release, and
+`--sigmond-ref main` takes the newest of everything. A station that started on main can sit where
+`smd align` will not move it: K9TRV-exp (2026-12-28) got main's freeze commit, which align called
+"diverged from the pin".
+
+The gateway's RAC page cannot tell that a converted station runs Sigmond, because the WD tunnel stays.
+An administrator marks it with the **+** beside the station's name.
 
 `install` never asks questions. It reads the reporter ID, grid and callsign from `wsprdaemon.conf`,
 and always runs `smd bringup --non-interactive`. Before 2026-12-07, an `install` started from a
@@ -65,7 +74,7 @@ Where a bundle exists, Sigmond seeds it as before. `smd admin wisdom plan` remea
 ## What `post` fixes, in order
 
 1. **Checkout ownership.** git refuses to fetch or pull a checkout with mixed ownership. Root-owned checkouts under `/opt/git/sigmond` go to `sigmond`, and stray files in each `.git` go to the checkout's owner.
-2. **`smd align --apply`.** Aligns every component to the blessed release, or to a release candidate with `post --manifest FILE` (`install` clones Sigmond main; aligned to the blessed release, its newer components stay but are reported as drift). It installs nothing new and never installs `sigmond-rac`.
+2. **`smd align --apply`.** Aligns every component to the blessed release, or to a release candidate with `post --manifest FILE` (`install` already starts from the newest blessed release; after `install --sigmond-ref main`, components newer than the release stay but are reported as drift). It installs nothing new and never installs `sigmond-rac`.
 3. **FT4/FT8 SSRC collision.** WD's template lists 8 m (40.680 MHz) under both FT8 and FT4, and ka9q-python derives one SSRC for both, so one channel silently drops. `post` removes the duplicate from FT4.
 4. **systemd manager affinity.** Replaces WD's `radiod-cpu-affinity.conf` with `sigmond-cpu-affinity.conf` (everything except radiod's cores) and moves PID 1 there with taskset, because `daemon-reexec` does not narrow it.
 5. **Kernel isolation.** Sets `write_kernel_isolation = true`, runs `smd admin diag cpu-affinity --apply` (isolcpus, nohz_full and rcu_nocbs on radiod's cores, the FFT core included; on a CPU with two L3 caches, such as the Ryzen 5 5500U, Sigmond isolates radiod's whole cache group, so N6GN4 has 6-11 isolated while radiod runs on 10-11), masks irqbalance and enables `sigmond-guest-irq-affinity`, which moves every movable IRQ to the first non-radiod core pair.
