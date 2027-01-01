@@ -290,6 +290,19 @@ Since sigmond 5887f1a, the wizard keeps the login already in the station's frpc 
 
 ## After the conversion
 
+Two things remain once `verify` passes:
+
+1. **Look at the station's own pages.**  From any computer on the same network, open
+   `http://<station address>:8000/setup`.  It shows who and where the station is, its sensors, the
+   data it has stored, and what it sends.  `smd setup` prints the same in a terminal.  The fourth step
+   is already done if `post` or `verify` released the uploads.  The front page, without `/setup`, says
+   how the station is doing from day to day.
+2. **Turn password logins off.**  The conversion leaves ssh as WsprDaemon had it, and the RAC tunnel
+   leads to that same ssh login.  If the account still has an easily guessed password, change it now
+   with `passwd`.  Make sure that you, and everyone who helps with the station over the RAC, have a
+   key on it.  Then follow
+   [Turn password logins off](https://github.com/HamSCI/sigmond/blob/main/docs/operator/day-2.md#turn-password-logins-off).
+
 - Logs and markers are in the bundle: `~/wd-to-sigmond/bundle-*/{post,verify-*}.log`.
 - `verify` also works on a station converted before this script existed (it then keeps no log).
 - `restore --check` lists what a restore would stop, without stopping anything.
