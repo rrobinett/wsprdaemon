@@ -28,6 +28,7 @@ cat >/dev/null
 keys=(); dest=""
 while [[ $# -gt 0 ]]; do case $1 in -i) keys+=("$2"); shift 2;; -o|-F|-b) shift 2;; -*) shift;; *) dest=$1; shift;; esac; done
 h=${dest#*@}; echo "${dest} ${#keys[@]}" >> "$T/connections"
+[[ $h == gw1.* && ! -s $T/acct.$h ]] && : > "$T/gw1-banned"
 [[ -e $T/down.$h ]] && { echo "ssh: connect to host $h port 22: Connection timed out" >&2; exit 255; }
 for k in "${keys[@]}"; do
     if grep -qF "$(ssh-keygen -y -P "" -f "$k" | cut -d' ' -f1,2)" "$T/acct.$h" 2>/dev/null; then
@@ -62,6 +63,7 @@ go() { ensure_gateway_login > "${T}/out" 2>&1; GOT=$?; }
 n() { wc -l < "${T}/$1" | tr -d ' '; }
 
 ( setup; load   ### already uploads under this name
+  echo "WD_SERVER_USER_LIST=(\"K9TRV-5@${G1}\" \"K9TRV-5@${G2}\")" >> "${WD_HOME}/wsprdaemon.conf"
   acct ${G1} ready "${HOME}/.ssh/id_ecdsa"; acct ${G2} ready "${HOME}/.ssh/id_ecdsa"; go
   check "working login: accepted" '[[ ${GOT} == 0 ]]'
   check "working login: one connection each, nothing registered" '[[ $(n connections) == 2 && $(n uploads) == 0 ]]'
@@ -77,7 +79,7 @@ n() { wc -l < "${T}/$1" | tr -d ' '; }
 
 ( setup; load; go   ### no account at all
   check "no account: made, with the WD user's key" '[[ ${GOT} == 0 ]] && grep -qF "$(cat ${HOME}/.ssh/id_ed25519.pub)" ${T}/info'
-  check "no account: one refusal per gateway" '[[ $(wc -l < ${REFUSALS}) -eq 2 ]]'
+  check "no account: one refusal, on gw2; gw1 never sees an unknown name" '[[ $(wc -l < ${REFUSALS}) -eq 1 && ! -e ${T}/gw1-banned ]]'
   check "no account: the tar holds no spots" '[[ $(grep -c "txt$" ${T}/list) == 2 ]]'
   exit ${FAILED} ) || FAILED=1
 
@@ -88,24 +90,29 @@ n() { wc -l < "${T}/$1" | tr -d ' '; }
 ( setup; load   ### reinstalled: the account has a key this station lost
   ssh-keygen -q -t ed25519 -N "" -f "${T}/lost"; acct ${G1} ready "${T}/lost"; acct ${G2} ready "${T}/lost"; go
   check "lost key: fails and prints the key for the admin" '[[ ${GOT} == 1 ]] && grep -qF "$(cut -d" " -f2 ${HOME}/.ssh/id_ed25519.pub)" ${T}/out'
-  check "lost key: two refusals per gateway, no more" '[[ $(n connections) == 4 ]]'
-  go; check "lost key: an immediate second run tries no login" '[[ ${GOT} == 1 && $(n connections) == 4 ]]'
+  check "lost key: two refusals on gw2, gw1 not contacted" '[[ $(n connections) == 2 ]] && ! grep -q "${G1}" ${T}/connections'
+  go; check "lost key: an immediate second run tries no login" '[[ ${GOT} == 1 && $(n connections) == 2 ]]'
   now=$(date +%s); for h in ${G1} ${G2}; do for d in 4000 5000 6000; do echo "$((now-d)) $h K9TRV-5"; done; done > "${REFUSALS}"
-  go; check "three refusals in a day: no login" '[[ ${GOT} == 1 && $(n connections) == 4 ]]'
+  go; check "three refusals in a day: no login" '[[ ${GOT} == 1 && $(n connections) == 2 ]]'
   for h in ${G1} ${G2}; do for d in 90000 91000 92000; do echo "$((now-d)) $h K9TRV-5"; done; done > "${REFUSALS}"
-  go; check "a day later it tries again" '[[ $(n connections) -gt 4 ]]'
+  go; check "a day later it tries again" '[[ $(n connections) -gt 2 ]]'
   exit ${FAILED} ) || FAILED=1
 
-( setup; load   ### gw1 knows both keys, gw2 only the second: the common one wins
-  acct ${G1} ready "${HOME}/.ssh/id_ed25519" "${HOME}/.ssh/id_ecdsa"; acct ${G2} ready "${HOME}/.ssh/id_ecdsa"; go
-  check "different keys: settles on the one both know" '[[ ${GOT} == 0 && $(n uploads) == 0 ]] && grep -q "accept K9TRV-5 with .*id_ecdsa" ${T}/out'
+( setup; load   ### gw2 has the account and gw1 does not: it is asked for before gw1 is contacted
+  acct ${G2} ready "${HOME}/.ssh/id_ecdsa"; go
+  check "account only on gw2: made on gw1 first" '[[ ${GOT} == 0 && $(n uploads) == 1 && ! -e ${T}/gw1-banned ]]'
+  check "account only on gw2: with the key gw2 knows" 'grep -qF "$(cat ${HOME}/.ssh/id_ecdsa.pub)" ${T}/info'
   exit ${FAILED} ) || FAILED=1
 
-( setup; load   ### one gateway down
-  acct ${G1} ready "${HOME}/.ssh/id_ed25519"; : > "${T}/down.${G2}"; go
-  check "one gateway down: goes on with a warning" '[[ ${GOT} == 0 ]] && grep -q "WARN.*${G2} did not answer" ${T}/out'
-  : > "${T}/down.${G1}"; go
-  check "both down: fails, registers nothing, records no refusal" '[[ ${GOT} == 1 && $(n uploads) == 0 && ! -e ${REFUSALS} ]]'
+( setup; load; : > "${T}/noserver"; go   ### the WD servers never act on the registration
+  check "nothing made: fails without contacting gw1" '[[ ${GOT} == 1 && ! -e ${T}/gw1-banned ]] && ! grep -q "${G1}" ${T}/connections'
+  exit ${FAILED} ) || FAILED=1
+
+( setup; load   ### gateways down
+  acct ${G1} ready "${HOME}/.ssh/id_ed25519"; acct ${G2} ready "${HOME}/.ssh/id_ed25519"; : > "${T}/down.${G1}"; go
+  check "gw1 down: goes on with a warning" '[[ ${GOT} == 0 ]] && grep -q "WARN.*${G1} did not answer" ${T}/out'
+  : > "${T}/down.${G2}"; : > "${T}/connections"; : > "${T}/uploads"; go
+  check "gw2 down: fails, registers nothing, leaves gw1 alone" '[[ ${GOT} == 1 && $(n uploads) == 0 && ! -e ${REFUSALS} ]] && ! grep -q "${G1}" ${T}/connections'
   exit ${FAILED} ) || FAILED=1
 
 ( setup; load; : > "${T}/ftpdown"; go
