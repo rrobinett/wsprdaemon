@@ -1,5 +1,7 @@
 #!/bin/bash
-# wd-to-sigmond.sh — move an RX888 WsprDaemon station to a bare-metal Sigmond install, and back.
+# wd-to-sigmond.sh — move a WsprDaemon station to a bare-metal Sigmond install, and back.
+#
+# Receivers: a local RX888, KiwiSDRs, or both.  Computers: x86-64, and 64-bit ARM such as a Raspberry Pi with Kiwis.
 #
 # Generalized from the hand-made kit that converted KJ6MKI (RAC 84) on 2026-10-27/28
 # (bundle.sh, handover.sh, pre-sigmond.sh, restore.sh), plus every problem that station's
@@ -36,6 +38,8 @@
 #   --grid LOCATOR     default: REPORTER_GRID from wsprdaemon.conf
 #   --callsign CALL    default: the reporter id up to the first '/' or '-'
 #   --yes              no prompts
+#   Each Kiwi that WSPR_SCHEDULE uses gets its own wspr-recorder instance (WSPR and FST4W; no FT8/FT4 on a Kiwi).
+#   A station with only Kiwis gets no radiod and no bring-up profile.
 #
 # post options:
 #   --manifest FILE    align to, and record, the release candidate FILE describes, not the newest blessed release.
@@ -174,6 +178,298 @@ wd_reporter_id() {   ### REPORTER_ID, else WSPRNET_REPORTER_ID (the name most co
 }
 wd_reporter_grid() {   ### REPORTER_GRID, else the RECEIVER_LIST grid
     local g; g=$(wd_conf_value REPORTER_GRID); [[ -n ${g} ]] || g=$(wd_receiver_field 4); echo "${g}"
+}
+
+### ---------------------------------------------------------------- KiwiSDRs
+### Sigmond's wspr-recorder records WSPR and FST4W from a Kiwi ([[source]] kiwisdr = "host:port"), one audio channel per
+### band, and the bands are fixed.  Its receiver list and `smd admin instance enable` know only radiod, so the instance
+### files are written here, as they were by hand for KPH3.
+declare -r WSPR_ETC=${WSPR_ETC:-/etc/wspr-recorder}
+wd_conf_arrays() {   ### RECEIVER_LIST ('R') and WSPR_SCHEDULE ('S') entries, NUL-ended.  Sourced as WD does: schedules are often built from other arrays
+    env -i HOME="${HOME}" USER="$(id -un)" PATH="${PATH}" bash -c '
+        source "$1" >/dev/null 2>&1 </dev/null
+        for e in "${RECEIVER_LIST[@]}"; do printf "R%s\0" "$e"; done
+        for e in "${WSPR_SCHEDULE[@]}"; do printf "S%s\0" "$e"; done
+        for e in "${KIWI_AGC_LIST[@]}"; do printf "A%s\0" "$e"; done' _ "${WD_HOME}/wsprdaemon.conf"
+}
+### kiwi_tool kinds           prints "kiwi" and/or "ka9q": the receivers WSPR_SCHEDULE uses
+### kiwi_tool plan REPORTER   what carries over, one "LEVEL<tab>text" line each; never a password
+### kiwi_tool write REPORTER DIR MEM_MB   writes KEY.toml and KEY.env per Kiwi into DIR, and prints the KEYs
+kiwi_tool() { wd_conf_arrays | python3 -I -c "${KIWI_PY}" "$@"; }
+KIWI_PY=$(cat <<'PY'
+import json, os, re, sys
+BANDS = {'2200': 136000, '630': 474200, '160': 1836600, '80': 3568600, '80eu': 3592600, '60': 5287200, '60eu': 5364700,
+         '40': 7038600, '30': 10138700, '22': 13553900, '20': 14095600, '17': 18104600, '15': 21094600, '12': 24924600,
+         '10': 28124600}                       # a Kiwi tunes 0-30 MHz
+MODES = ['W2', 'F2', 'F5', 'F15', 'F30', 'W15']
+rx, sched, agc, notes = {}, [], set(), []
+for item in sys.stdin.buffer.read().decode('utf-8', 'replace').split('\0'):
+    f = item[1:].split()
+    if item[:1] == 'R' and len(f) >= 4:
+        rx[f[0]] = {'name': f[0], 'addr': f[1], 'call': f[2].upper(), 'grid': f[3],
+                    'pw': '' if len(f) < 5 or f[4] == 'NULL' else f[4], 'adj': f[5] if len(f) > 5 else ''}
+    elif item[:1] == 'S' and len(f) >= 2:
+        sched.append((f[0], f[1:]))
+    elif item[:1] == 'A' and f:
+        agc.add(f[0])
+
+def real(name, seen=()):                       # a MERG_ receiver stands for the receivers in its address field
+    if not name.startswith('MERG'):
+        return [name]
+    if name in seen or name not in rx:
+        return []
+    return [r for m in rx[name]['addr'].split(',') for r in real(m, seen + (name,))]
+
+def minute(t):                                 # sunrise and sunset are near enough at 06:00 and 18:00 to rank bands
+    m = re.fullmatch(r'(sunrise|sunset)?([+-])?(?:(\d{1,2}):(\d\d))?', t)
+    if not m:
+        return 0
+    off = int(m[3] or 0) * 60 + int(m[4] or 0)
+    return ({'sunrise': 360, 'sunset': 1080}.get(m[1], 0) + (-off if m[2] == '-' else off)) % 1440
+
+used = {r for _, jobs in sched for j in jobs for r in real(j.split(',')[0])}
+if sys.argv[1] == 'kinds':
+    if any(r.startswith('KIWI_') for r in used): print('kiwi')
+    if any(r.startswith('KA9Q_') for r in used): print('ka9q')
+    sys.exit(0)
+
+sched.sort(key=lambda e: minute(e[0]))
+starts = [minute(t) for t, _ in sched]
+kiwis = {}                                     # (address, call) -> Kiwi: two names for one Kiwi and call are one reporter
+for name, r in rx.items():
+    if not name.startswith('KIWI_'):
+        continue
+    if name not in used:
+        notes.append(('INFO', f"{name} is not in WSPR_SCHEDULE: left out"))
+        continue
+    addr = r['addr'] if ':' in r['addr'] else r['addr'] + ':8073'
+    k = kiwis.setdefault((addr, r['call']), dict(r, addr=addr, names=[], time={}, modes={}, limit=0))
+    k['names'].append(name)
+for k in kiwis.values():
+    other, high, lost = set(), set(), set()
+    for i, (_, jobs) in enumerate(sched):
+        length = ((starts[(i + 1) % len(sched)] - starts[i]) % 1440 or 1440) if len(sched) > 1 else 1440
+        now = set()
+        for j in jobs:
+            f = j.split(',')
+            if len(f) < 2 or not set(real(f[0])) & set(k['names']):
+                continue
+            band, modes = f[1], (f[2].split(':') if len(f) > 2 and f[2] else ['W2'])
+            now.add(band)
+            if band not in BANDS:
+                (high if re.fullmatch(r'\d+', band) else other).add(band)
+                continue
+            keep = [m for m in modes if m in MODES]
+            lost |= set(modes) - set(keep)
+            if keep:
+                k['modes'].setdefault(band, set()).update(keep)
+        for band in now & set(k['modes']):
+            k['time'][band] = k['time'].get(band, 0) + length
+        k['limit'] = max(k['limit'], len(now))
+    label = '+'.join(k['names'])
+    rank = sorted(k['modes'], key=lambda b: (-k['time'].get(b, 0), list(BANDS).index(b)))
+    k['bands'] = sorted(rank[:k['limit']], key=list(BANDS).index)
+    dropped = rank[k['limit']:]
+    if dropped:
+        notes.append(('WARN', f"{label} changes bands by time of day, which sigmond cannot do on a Kiwi yet: it keeps the "
+                              f"{k['limit']} bands WD used longest (all day) and drops {' '.join(dropped)}"))
+    elif len(sched) > 1 and any(k['time'][b] < 1440 for b in k['bands']):
+        notes.append(('INFO', f"{label}: every band now runs all day; WD ran some of them for part of it"))
+    if other: notes.append(('WARN', f"{label}: {' '.join(sorted(other))} stop with WD: sigmond records only WSPR and FST4W from a Kiwi"))
+    if high:  notes.append(('WARN', f"{label}: the bands {' '.join(sorted(high, key=int))} m are outside a Kiwi's 0-30 MHz and are dropped"))
+    if lost:  notes.append(('WARN', f"{label}: modes {' '.join(sorted(lost))} are not ones sigmond decodes: dropped"))
+    if set(k['names']) & agc:
+        notes.append(('WARN', f"{label} has Kiwi AGC settings (KIWI_AGC_LIST): sigmond records with WD's usual fixed 60 dB gain instead"))
+    k['offset'] = None
+    if k['adj']:
+        m = re.fullmatch(r'DEFAULT:([+-]?\d+(?:\.\d+)?)', k['adj'])
+        if m: k['offset'] = float(m[1])
+        else: notes.append(('WARN', f"{label}: the per-band noise adjustments in RECEIVER_LIST do not carry over; its noise levels are reported unadjusted"))
+kiwis = [k for k in kiwis.values() if k['bands']]
+
+key = lambda c: c.replace('/', '-').replace('=', '-')
+main = (sys.argv[2] if len(sys.argv) > 2 else '').upper()
+### the RX888's recorder runs as the station's reporter, so no Kiwi can have that name as well
+taken = {key(main)} if any(r.startswith('KA9Q_') for r in used) and main else set()
+count = {}
+for k in kiwis:
+    call = k['call']; n = count[call] = count.get(call, 0) + 1
+    k['id'] = call
+    while key(k['id']) in taken or (n > 1 and k['id'] == call):
+        k['id'] = f"{call}{'-' if '/' in call else '/'}K{n}"; n += 1
+    taken.add(key(k['id']))
+    k['key'] = key(k['id'])
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9-]*[A-Z0-9]', k['key']):
+        notes.append(('FAIL', f"{'+'.join(k['names'])}: '{k['id']}' cannot be a sigmond reporter name (letters, digits, / and - only)"))
+    if k['id'] != call:
+        notes.append(('WARN', f"{'+'.join(k['names'])} will report as {k['id']}, a new name on wsprnet.org: {call} is taken by another "
+                              "receiver here, and sigmond needs a name for each"))
+
+if sys.argv[1] == 'plan':
+    for k in kiwis:
+        bands = ' '.join(f"{b}({':'.join(m for m in MODES if m in k['modes'][b])})" for b in k['bands'])
+        print(f"OK\t{'+'.join(k['names'])} at {k['addr']} -> reporter {k['id']}, {k['grid']}, Kiwi channels {len(k['bands'])}: {bands}")
+    if not kiwis: print('FAIL\tno Kiwi in WSPR_SCHEDULE has a WSPR band')
+    for level, text in notes: print(f'{level}\t{text}')
+    sys.exit(0)
+
+if any(level == 'FAIL' for level, _ in notes): sys.exit(1)
+out, mem = sys.argv[3], int(sys.argv[4])
+q = lambda v: json.dumps(v, ensure_ascii=False)          # a JSON string is a valid TOML basic string
+os.umask(0o077)
+for k in kiwis:
+    t = ['# Written by wd-to-sigmond.sh from wsprdaemon.conf (' + '+'.join(k['names']) + ').',
+         '# A KiwiSDR has no place in site-profile.toml [[receiver]] yet, so edit it here, then:',
+         f"#   sudo systemctl restart wspr-recorder@{k['key']}",
+         '[instance]', f"reporter_id = {q(k['id'].replace('/', '='))}", 'sources = []', '',
+         '[recorder]', 'output_dir = "/dev/shm/wspr-recorder"', 'sample_format = "int16"', 'max_file_age_minutes = 35',
+         'max_files_per_band = 35', f"status_file = {q('status-' + k['key'] + '.json')}",
+         f"ipc_socket = {q('/run/wspr-recorder/control-' + k['key'] + '.sock')}", '',
+         '[timing]', 'authority = "auto"', '',
+         '[channel_defaults]', 'sample_rate = 12000', 'mode = "usb"', 'agc = false', 'gain = 0.0', 'low = 1300', 'high = 1700', '',
+         '[[source]]', f"kiwisdr = {q(k['addr'])}", f"channels = {len(k['bands'])}", f"password = {q(k['pw'])}",
+         f"label = {q('+'.join(k['names']))}"]
+    if k['offset'] is not None: t.append(f"noise_offset_db = {k['offset']}")
+    for b in k['bands']:
+        t += ['', '[[band]]', f'frequency = "{BANDS[b]}"', f"modes = {q([m for m in MODES if m in k['modes'][b]])}"]
+    open(os.path.join(out, k['key'] + '.toml'), 'w').write('\n'.join(t) + '\n')
+    e = ['# Written by wd-to-sigmond.sh', 'WD_DECODE_VIA_DB=1', f"WD_RECEIVER_CALL={k['id']}", f"WD_RECEIVER_GRID={k['grid']}",
+         'WSPR_USE_HS_UPLOADER=0']
+    if mem < 1000:
+        e += ['# under 1 GB of memory: one long decode and one jt9 at a time, and smaller audio buffers',
+              'WSPR_DECODE_LONG_MIN_PERIOD=300', 'WSPR_JT9_MAX_CONCURRENT=1', 'WSPR_RING_HEADROOM_SECONDS=240']
+    open(os.path.join(out, k['key'] + '.env'), 'w').write('\n'.join(e) + '\n')
+    print(k['key'])
+PY
+)
+wd_uses_kiwi() { kiwi_tool kinds 2>/dev/null | grep -qx kiwi; }
+wd_uses_ka9q() { kiwi_tool kinds 2>/dev/null | grep -qx ka9q; }
+wd_kiwi_only() { wd_uses_kiwi && ! wd_uses_ka9q; }
+mem_mb() { awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo; }
+
+kiwi_instances() {   ### the sigmond side: wspr-recorder instances that record from a Kiwi, one key per line
+    local f
+    for f in $(sudo -n sh -c "grep -lE '^[[:space:]]*kiwisdr[[:space:]]*=' ${WSPR_ETC}/*.toml" 2>/dev/null); do
+        f=${f##*/}; [[ ${f} == config.toml ]] || echo "${f%.toml}"      ### install_kiwi_only makes config.toml a link to one of them
+    done
+}
+kiwi_only_station() {   ### sigmond records from Kiwis and has no radiod of its own
+    local confs=(/etc/radio/radiod@*.conf)
+    [[ ${#confs[@]} == 0 && -n $(kiwi_instances) ]]
+}
+
+check_kiwis() {   ### check: what each Kiwi becomes, and whether it answers
+    local level text addr
+    while IFS=$'\t' read -r level text; do
+        case ${level} in
+            OK) ok "${text}" ;; WARN) warn "${text}" ;; FAIL) bad "${text}" ;; *) log "  INFO  ${text}" ;;
+        esac
+        [[ ${level} == OK ]] || continue
+        addr=$(sed -E 's/^.* at ([^ ]+) -> reporter .*/\1/' <<< "${text}")
+        curl -fsS -m 8 -o /dev/null "http://${addr}/status" 2>/dev/null || warn "the Kiwi at ${addr} does not answer http://${addr}/status"
+    done < <(kiwi_tool plan "${REPORTER:-$(wd_reporter_id)}" || printf 'FAIL\tcannot read the Kiwis from wsprdaemon.conf\n')
+    ### wspr-recorder times a Kiwi's audio by this computer's clock
+    [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]] && ok "the clock is synchronized: sigmond times Kiwi audio by it" \
+        || warn "this computer's clock is not synchronized: sigmond times Kiwi audio by it, so set up NTP (chrony) first"
+}
+
+install_kiwi_instances() {   ### one wspr-recorder instance per Kiwi; an instance that is already there is kept
+    local tmp key keys
+    tmp=$(mktemp -d "${BUNDLE}/kiwi.XXXXXX") || die "cannot make a directory in ${BUNDLE}"      ### 0700: the files hold Kiwi passwords
+    keys=$(kiwi_tool write "${REPORTER}" "${tmp}" "$(mem_mb)") || { rm -rf "${tmp}"; die "cannot make the Kiwi configuration from wsprdaemon.conf: run '$0 check'"; }
+    run sudo -n install -d -m 755 "${WSPR_ETC}/env"
+    for key in ${keys}; do
+        if sudo -n test -e "${WSPR_ETC}/${key}.toml"; then
+            log "${WSPR_ETC}/${key}.toml already exists: kept"
+        else
+            run sudo -n install -m 640 -o wsprrec -g sigmond "${tmp}/${key}.toml" "${WSPR_ETC}/${key}.toml" || die "cannot write ${WSPR_ETC}/${key}.toml"
+            run sudo -n install -m 644 -o root -g sigmond "${tmp}/${key}.env" "${WSPR_ETC}/env/${key}.env" || die "cannot write ${WSPR_ETC}/env/${key}.env"
+        fi
+        ### not `smd admin instance enable`: it refuses a config with no radiod source
+        run sudo -n systemctl enable --now "wspr-recorder@${key}.service" || warn "wspr-recorder@${key} did not start: journalctl -u wspr-recorder@${key}"
+    done
+    rm -rf "${tmp}"
+}
+
+### The name hs-uploader logs in to the gateways as is the first recorder instance's in sort order, unless the station
+### has an uploader_call.  With a recorder per Kiwi that could be any of them, so name it: handover tested this one.
+seed_station() {   ### reporter id + upload name into coordination.toml, which `smd config identity` has no options for
+    log "+ coordination.toml [station]: reporter_id = uploader_call = ${REPORTER}"
+    [[ ${DRY_RUN} == yes ]] && return 0
+    sudo -n python3 -I - "${SIGMOND_BASE}/sigmond/lib" "${REPORTER}" <<'PY' 2>&1 | tee -a "${LOG}"
+import sys
+sys.path.insert(0, sys.argv[1])
+from sigmond.coordination import load_coordination, render_env, write_station_identity
+from sigmond.paths import COORDINATION_ENV, COORDINATION_PATH
+write_station_identity(reporter_id=sys.argv[2])
+if not load_coordination().station.uploader_call:
+    text = COORDINATION_PATH.read_text()
+    COORDINATION_PATH.write_text(text.replace('[station]\n', '[station]\nuploader_call = "%s"\n' % sys.argv[2], 1))
+assert load_coordination().station.uploader_call, 'uploader_call did not take'
+COORDINATION_ENV.write_text(render_env(load_coordination()))
+PY
+    return "${PIPESTATUS[0]}"
+}
+
+### Sigmond compiles its decoders with one job per CPU but one, and one C++ job took 600 MB: on a 1 GB, 4-CPU machine
+### without swap the kernel killed the compiler (2027-01-01).  A file, not a partition, and only while building.
+declare -r BUILD_SWAP=${BUILD_SWAP:-/var/tmp/wd-to-sigmond.swap}
+add_build_swap() {
+    local have; have=$(awk '/^(MemAvailable|SwapFree):/{t+=$2} END{print int(t/1024)}' "${MEMINFO:-/proc/meminfo}")
+    [[ ${have} -ge 3000 ]] && return 0
+    log "${have} MB of memory and swap free: adding 2 GB of swap while the decoders build (${BUILD_SWAP})"
+    remove_build_swap
+    trap remove_build_swap EXIT
+    { run sudo -n fallocate -l 2G "${BUILD_SWAP}" && run sudo -n chmod 600 "${BUILD_SWAP}" && run sudo -n mkswap -q "${BUILD_SWAP}" \
+        && run sudo -n swapon "${BUILD_SWAP}"; } || { remove_build_swap; warn "no extra swap: if the build fails, free some memory and run install again"; }
+}
+remove_build_swap() {
+    [[ -e ${BUILD_SWAP} ]] || return 0
+    sudo -n swapoff "${BUILD_SWAP}" 2>/dev/null; sudo -n rm -f "${BUILD_SWAP}"
+}
+
+install_kiwi_only() {   ### what `smd bringup` does, for a station it has no profile for: no radiod, no SDR on USB
+    local py="import sys; sys.path.insert(0, '${SIGMOND_BASE}/sigmond/lib'); from sigmond.bringup import provision_sink_main; sys.exit(provision_sink_main())"
+    log "## only Kiwis here: wspr-recorder and hs-uploader, no radiod"
+    run sg sigmond -c "${SMD} config identity --call ${CALLSIGN} --grid ${GRID}" || die "smd config identity failed: read ${LOG}"
+    seed_station || die "cannot write the station's reporter id: read ${LOG}"
+    ### before any writer starts, or the store is created without the group's write permission (sigmond#42)
+    run sudo -n python3 -I -c "${py}" || die "cannot make sigmond's spot store: read ${LOG}"
+    run sudo -n install -d -m 2775 -o root -g sigmond /var/lib/hs-uploader
+    ### --yes: wspr-recorder asks for ka9q-radio, which a Kiwi does not need
+    log "the decoders are built on this computer: minutes on a PC, up to an hour or more on a small Raspberry Pi"
+    add_build_swap
+    run sg sigmond -c "SIGMOND_NO_RAC=1 ${SMD} install wspr-recorder --yes" || die "wspr-recorder did not install: read ${LOG}; rerun is safe"
+    run sg sigmond -c "SIGMOND_NO_RAC=1 ${SMD} install hs-uploader --yes" || die "hs-uploader did not install: read ${LOG}; rerun is safe"
+    remove_build_swap
+    install_kiwi_instances
+    ### the recorder's shared config.toml stays a template here, and smd status reports its radiod placeholder as an error
+    ### for ever.  Nothing records from it, so let it name the first Kiwi's.
+    local shared=${WSPR_ETC}/config.toml first
+    first=$(kiwi_instances | head -1)
+    if [[ -n ${first} ]] && sudo -n grep -qs '^status *= *"<configure-via-config-init>"' "${shared}"; then
+        run sudo -n mv "${shared}" "${shared}.template"
+        run sudo -n ln -s "${first}.toml" "${shared}"
+    fi
+    ### as bring-up does on a first install: nothing leaves the station until post has checked the gateways
+    sudo -n grep -qs '^\[uploads\]' /etc/sigmond/coordination.toml \
+        || run sg sigmond -c "${SMD} config uploads disable --reason 'first install from the repos: held until checks pass'"
+    run sg sigmond -c "${SMD} admin uploader manifest --write --enable" || die "no uploader manifest: read ${LOG}"
+    run sudo -n systemctl reset-failed hs-uploader.service
+}
+
+verify_kiwis() {   ### each Kiwi recorder runs, and the Kiwi gives it its channels
+    local key line got want
+    for key in $(kiwi_instances); do
+        systemctl is-active -q "wspr-recorder@${key}" && ok "wspr-recorder@${key} active" || { bad "wspr-recorder@${key} $(systemctl is-active "wspr-recorder@${key}")"; continue; }
+        line=$(sudo -n journalctl -u "wspr-recorder@${key}" --since -6min --no-pager -o cat | grep -oE '[0-9]+ of [0-9]+ channels obtained' | tail -1)
+        read -r got _ want _ <<< "${line}"
+        if [[ -z ${line} ]]; then warn "${key}: no Kiwi channel count in the last 6 minutes (wait one 2-minute cycle after boot)"
+        elif [[ ${got} == "${want}" ]]; then ok "${key}: the Kiwi gives all ${want} channels"
+        elif [[ ${got} == 0 ]]; then bad "${key}: the Kiwi gives none of ${want} channels: journalctl -u wspr-recorder@${key}"
+        else warn "${key}: the Kiwi gives ${got} of ${want} channels: listeners may hold the rest, or its admin page limits API connections"
+        fi
+    done
 }
 
 wd_recorded_wwv() {   ### an uncommented WWV/WWVB band in any WSPR_SCHEDULE line
@@ -591,6 +887,7 @@ ensure_gateway_login() {   ### 0 = gw1 and gw2 take this station's SFTP login wi
         [[ ${registered} == yes ]] && { gateway_login_failed "${gw2}" "${login}" "${use}"; return 1; }
         if [[ ${DRY_RUN} == yes ]]; then log "+ would register ${use}.pub for ${login}, wait ${REGISTER_WAIT_SECS} s and test again"; return 0; fi
         log "  registering ${use}.pub for ${login} with the WD servers, which make or repair the account on both gateways"
+        command -v bzip2 >/dev/null || run sudo -n apt-get install -y bzip2      ### tar's -j; a bare Debian 13 has none
         register_gateway_key "${login}" "${use}" || { bad "the registration upload to ${REGISTER_URL} failed"; return 1; }
         registered=yes
         log "  waiting ${REGISTER_WAIT_SECS} s for them"
@@ -1070,7 +1367,15 @@ cmd_check() {
         newer)  warn "OS ${PRETTY_NAME} is not one we have tested (Debian 12/13, Ubuntu 22.04/24.04/26.04): it will probably work, but nobody has checked" ;;
         *)      bad "OS ${PRETTY_NAME} is not one sigmond's bare-metal guide supports (Debian 12 or later, Ubuntu 22.04 or later)" ;;
     esac
-    [[ $(uname -m) == x86_64 ]] && ok "x86-64" || bad "arch $(uname -m): sigmond's bare-metal path is x86-64"
+    local arch kiwi=no ka9q=no; arch=$(dpkg --print-architecture 2>/dev/null)     ### not uname: a 64-bit kernel can run a 32-bit system
+    [[ -f ${WD_HOME}/wsprdaemon.conf ]] && { wd_uses_kiwi && kiwi=yes; wd_uses_ka9q && ka9q=yes; }
+    case ${arch} in
+        amd64) ok "x86-64" ;;
+        arm64) if [[ ${ka9q} == yes ]]; then warn "64-bit ARM with an RX888: nobody has converted one; KiwiSDR stations on ARM are what was tested"
+               else ok "64-bit ARM$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0' | sed 's/^/: /')"; fi ;;
+        *)     bad "${arch:-$(uname -m)} system: sigmond needs 64-bit (amd64 or arm64). A Raspberry Pi 3 or later can run the 64-bit Raspberry Pi OS" ;;
+    esac
+    [[ $(mem_mb) -ge 1000 ]] || warn "$(mem_mb) MB of memory: enough for a Kiwi or two (a 512 MB Pi Zero ran 8 channels), but the decoders build slowly"
 
     [[ -f ${WD_HOME}/wsprdaemon.conf ]] && ok "wsprdaemon.conf at ${WD_HOME}" || bad "no ${WD_HOME}/wsprdaemon.conf"
     local rid grid
@@ -1078,7 +1383,11 @@ cmd_check() {
     log "reporter from wsprdaemon.conf: '${rid:-?}' grid '${grid:-?}' (override with install --reporter/--grid)"
 
     local rx; rx=$(lsusb | grep -cE '04b4:00f[13]')
-    [[ ${rx} -ge 1 ]] && ok "${rx} RX888 on USB" || bad "no RX888 on USB: this script converts local-RX888 stations only"
+    if [[ ${rx} -ge 1 ]]; then ok "${rx} RX888 on USB"
+    elif [[ ${kiwi} == yes && ${ka9q} == no ]]; then ok "no RX888: this station uses only KiwiSDRs"
+    else bad "no RX888 on USB, and WSPR_SCHEDULE does not use only KiwiSDRs: this script converts stations with a local RX888, KiwiSDRs or both"
+    fi
+    [[ ${rx} -ge 1 && ${kiwi} == yes && ${ka9q} == no ]] && warn "WSPR_SCHEDULE uses only KiwiSDRs, so the RX888 is left out of the conversion"
     [[ ${rx} -gt 1 ]] && warn "${rx} RX888s: multi-radiod stations were never converted this way; plan each radiod by hand"
     local d
     for d in /sys/bus/usb/devices/*; do
@@ -1087,11 +1396,10 @@ cmd_check() {
     done
 
     ### What the WD conf runs that sigmond will NOT reproduce
-    grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:8073|KIWI_' \
-        && warn "wsprdaemon.conf lists KiwiSDR receivers: sigmond does not decode from Kiwis; they stop with WD"
-    grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE 'MERGE_' \
-        && warn "MERGE_ receivers in use: sigmond has no MERGE; only the RX888's own spots continue"
-    grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE 'WWV(B|_[0-9])|CHU' \
+    [[ ${kiwi} == yes ]] && check_kiwis
+    grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE '[" ]MERG_[^ ,]*,' \
+        && warn "WSPR_SCHEDULE uses a MERG_ receiver: sigmond has no merge here; each receiver in it reports its own spots"
+    [[ ${kiwi}:${ka9q} != yes:no ]] && grep -vE '^[[:space:]]*#' "${WD_HOME}/wsprdaemon.conf" 2>/dev/null | grep -qE 'WWV(B|_[0-9])|CHU' \
         && log "  INFO  WWV/GRAPE recording in use: install adds hf-timestd to take it over; re-enroll PSWS ids"
 
     ### Things that bit KJ6MKI
@@ -1107,8 +1415,9 @@ cmd_check() {
     ip -4 -o addr show scope global | awk '{print $4}' | grep -vqE '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' \
         && warn "a public IPv4 address is on this host: smd bringup refuses until /etc/sigmond/allow-public-ip exists"
     local free_gb; free_gb=$(df -BG --output=avail /opt | tail -1 | tr -dc 0-9)
-    [[ ${free_gb} -ge 20 ]] && ok "${free_gb} GB free under /opt" || bad "${free_gb} GB free under /opt: want 20+"
-    wd_recorded_wwv && check_wwv_space
+    local want_gb=20; [[ ${kiwi} == yes && ${ka9q} == no ]] && want_gb=8      ### measured 2027-01-01: 4.2 GB without radiod
+    [[ ${free_gb} -ge ${want_gb} ]] && ok "${free_gb} GB free under /opt" || bad "${free_gb} GB free under /opt: want ${want_gb}+"
+    [[ ${kiwi}:${ka9q} != yes:no ]] && wd_recorded_wwv && check_wwv_space
     ### legacy-RAC hosts (WD <= 3.4.5, e.g. VK5ARG) run the untemplated wd-remote-access.service, not wd-remote-access@gw*
     local tunnels; tunnels=$(systemctl list-units --no-legend --plain 'wd-remote-access@*' 'wd-remote-access.service' | awk '$4=="running"{print $1}' | tr '\n' ' ')
     [[ -n ${tunnels} ]] && ok "RAC tunnels running (kept throughout): ${tunnels}" || warn "no wd-remote-access tunnel running: you may lose remote access"
@@ -1378,6 +1687,12 @@ cmd_install() {
     if [[ ! -x /usr/local/bin/smd ]]; then
         ( cd "${SIGMOND_BASE}/sigmond" && run ./install.sh ) || die "sigmond install.sh failed: rerun install (it retries install.sh until smd exists)"
     fi
+    if wd_kiwi_only; then
+        install_kiwi_only
+        mark INSTALLED
+        log "INSTALL OK — next: $0 post"
+        return 0
+    fi
     adopt_wd_wisdom
     ### bring-up runs in a new group context: install.sh just added us to the sigmond group
     ### always --non-interactive: this is a working station, so everything bring-up would ask is already known.
@@ -1391,6 +1706,12 @@ cmd_install() {
     local rc=${PIPESTATUS[0]}
     [[ ${rc} == 0 ]] || die "smd bringup exited ${rc}: read ${LOG}; rerun is safe (bring-up is idempotent)"
     fix_radiod_description
+    if wd_uses_kiwi; then
+        log "## the station's KiwiSDRs: one wspr-recorder instance each"
+        seed_station || warn "cannot name the uploader in coordination.toml: read ${LOG}"
+        install_kiwi_instances
+        run sg sigmond -c "${SMD} admin uploader manifest --write --enable" || warn "uploader manifest failed: read ${LOG}"
+    fi
     ### never --with-optional for a conversion; add GRAPE timing only where WD recorded WWV
     if wd_recorded_wwv; then
         log "wsprdaemon.conf recorded WWV: adding hf-timestd"
@@ -1565,7 +1886,8 @@ fix_upload_routing() {
     local rid; rid=${REPORTER:-$(wd_reporter_id)}
     [[ -n ${rid} ]] || { bad "no reporter id: cannot set per-instance upload routing"; return; }
     run "${SMD}" config reporters --wsprnet-proxy on
-    run "${SMD}" config upload psk-recorder "${rid}" --on --via server-merge
+    local psk=yes; kiwi_only_station && psk=no        ### no FT8/FT4 from a Kiwi, so no psk-recorder
+    [[ ${psk} == yes ]] && run "${SMD}" config upload psk-recorder "${rid}" --on --via server-merge
     systemctl list-units --all --no-legend --plain 'meteor-scatter@*' | grep -q . \
         && run "${SMD}" config upload meteor-scatter "${rid}" --on --via deposit
     local u
@@ -1577,6 +1899,7 @@ fix_upload_routing() {
     ### a hand-written legacy /etc/hs-uploader/pipelines.toml is not re-rendered (KJ6MKI): catch a direct wsprnet leg
     sudo -n journalctl -u hs-uploader --since -1min --no-pager -o cat | grep -q 'pipeline(s):.*wsprnet' \
         && bad "hs-uploader still runs a direct wsprnet pipeline: /etc/hs-uploader/pipelines.toml is legacy; set forward_to_wsprnet on the tar transport and drop that pipeline"
+    [[ ${psk} == yes ]] || return 0
     sudo -n journalctl -u 'psk-recorder@*' --since -1min --no-pager -o cat | grep -q 'direct PSKReporter uploader disabled' \
         && ok "psk-recorder: server-merge, forward_to_pskreporter=True" || warn "psk-recorder did not confirm server-merge delivery"
 }
@@ -1610,12 +1933,16 @@ cmd_post() {
         log "## align every component to the blessed release (installs nothing new; never sigmond-rac)"
     fi
     run "${SMD}" align ${target[@]+"${target[@]}"} --apply || warn "smd align reported a failure; it names the stale services and the smd restart to run"
-    fix_ft_ssrc_collisions
-    fix_manager_affinity
-    fix_kernel_isolation
-    fix_cpu_freq
-    fix_igmp_querier
-    fix_custom_channels
+    if kiwi_only_station; then
+        log "only Kiwis here: no radiod to tune CPUs, clocks or multicast for"
+    else
+        fix_ft_ssrc_collisions
+        fix_manager_affinity
+        fix_kernel_isolation
+        fix_cpu_freq
+        fix_igmp_querier
+        fix_custom_channels
+    fi
 
     fix_upload_routing
     log "## uploads: keep the ssh keys WD uploaded with, where the servers know them"
@@ -1647,7 +1974,8 @@ cmd_post() {
     log "## status"
     "${SMD}" status 2>&1 | strip_ansi | grep -E '✓|✗|⚠' | tee -a "${LOG}"
     mark POSTED
-    log "POST done (rc=${RC}) — next: $0 reboot   (activates the kernel isolation; the RX888 must be on USB 3 after it)"
+    log "POST done (rc=${RC}) — next: $0 reboot   ($(kiwi_only_station && echo "proves that the recorders start by themselves" \
+        || echo "activates the kernel isolation; the RX888 must be on USB 3 after it"))"
     return ${RC}
 }
 
@@ -1660,11 +1988,7 @@ cmd_reboot() {
     run sudo -n systemctl reboot
 }
 
-cmd_verify() {
-    ### verify also works on a station converted before this script existed (no bundle): it just keeps no log
-    [[ -n ${BUNDLE} ]] || BUNDLE=$(newest_bundle)
-    if [[ -d ${BUNDLE} ]]; then LOG=${BUNDLE}/verify-$(date -u +%Y%m%dT%H%M%SZ).log; else LOG=/dev/null; DRY_RUN=yes; fi
-    log "### verify $(hostname), up since $(uptime -s)"
+verify_radiod_host() {   ### isolation, clocks, IRQs, the RX888 and radiod
     local rc rcpus other
     rcpus=$(radiod_cpus); other=$(other_cpus)
     log "radiod CPUs: ${rcpus:-?}   other pool: ${other:-?}"
@@ -1733,6 +2057,17 @@ cmd_verify() {
             systemctl is-active -q "${u}" || systemctl is-enabled -q "${u}" 2>/dev/null && bad "${u} has no /etc/radio conf but is enabled or running"
         fi
     done
+}
+
+cmd_verify() {
+    ### verify also works on a station converted before this script existed (no bundle): it just keeps no log
+    [[ -n ${BUNDLE} ]] || BUNDLE=$(newest_bundle)
+    if [[ -d ${BUNDLE} ]]; then LOG=${BUNDLE}/verify-$(date -u +%Y%m%dT%H%M%SZ).log; else LOG=/dev/null; DRY_RUN=yes; fi
+    log "### verify $(hostname), up since $(uptime -s)"
+    local kiwi_only=no; kiwi_only_station && kiwi_only=yes
+    if [[ ${kiwi_only} == yes ]]; then log "only Kiwis here: CPU isolation, clocks, RX888 and radiod are not checked"; else verify_radiod_host; fi
+    verify_kiwis
+    local u
     systemctl --failed --no-legend --plain | awk '{print $1}' | while read -r u; do [[ -n ${u} ]] && warn "failed unit: ${u}"; done
     ### decoders: sigmond's default jt9/wsprd are the ubersdr builds (persistent shared-memory jt9 under jt9_decode -T)
     local b
@@ -1745,7 +2080,9 @@ cmd_verify() {
     echo "${st}" | grep -E '✗|⚠' | while read -r l; do warn "smd status: ${l}"; done
     ### smd prints "no contention" only when its CPU section has no warning at all, so a governor or foreign drop-in
     ### warning hid it (WWV-2: false FAIL).  Contention is a pinned process on radiod's cores or an unenforced radiod unit.
-    if echo "${st}" | grep -qE 'overlap radiod cores|radiod unit\(s\) unenforced'; then
+    if [[ ${kiwi_only} == yes ]]; then
+        :
+    elif echo "${st}" | grep -qE 'overlap radiod cores|radiod unit\(s\) unenforced'; then
         bad "smd reports CPU contention: $(echo "${st}" | grep -oE '[0-9]+ (pinned process\(es\) overlap radiod cores|radiod unit\(s\) unenforced)' | paste -sd ';' -)"
     elif echo "${st}" | grep -q 'radiod cores:'; then
         ok "smd: CPU plan applied, no contention"
@@ -1755,9 +2092,9 @@ cmd_verify() {
     echo "${st}" | grep -qE 'lan-capable|single-host-safe' && ok "network: $(echo "${st}" | grep -oE 'lan-capable|single-host-safe' | head -1)"
     ### spots: the recorders log a line per cycle; want some within the last 10 minutes
     local ft wspr
-    ft=$(sudo -n journalctl -u 'psk-recorder@*' --since -10min --no-pager -o cat | grep -c 'cycle_batcher.*spots')
+    ft=$(sudo -n journalctl -u 'psk-recorder@*' --since -10min --no-pager -o cat 2>/dev/null | grep -c 'cycle_batcher.*spots')
     wspr=$(sudo -n journalctl -u 'wspr-recorder@*' --since -10min --no-pager -o cat | grep -c 'spot_sink:cycle')
-    [[ ${ft} -gt 0 ]] && ok "${ft} FT cycles batched in 10 min" || bad "no FT cycles in 10 min"
+    [[ ${kiwi_only} == yes ]] || { [[ ${ft} -gt 0 ]] && ok "${ft} FT cycles batched in 10 min" || bad "no FT cycles in 10 min"; }
     [[ ${wspr} -gt 0 ]] && ok "${wspr} WSPR cycles in 10 min" || warn "no WSPR cycle in 10 min (wait one 2-min cycle after boot)"
     if ! systemctl list-unit-files --no-legend grape-daily.timer | grep -q .; then
         :
