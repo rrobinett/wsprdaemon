@@ -1,7 +1,8 @@
 # wd-to-sigmond.sh — moving a WsprDaemon station to bare-metal Sigmond
 
-`wd-to-sigmond.sh` converts an RX888 WsprDaemon station into a bare-metal (repo) Sigmond install,
-and can put it back. It is generalized from the hand conversion of KJ6MKI (RAC 84) on
+`wd-to-sigmond.sh` converts a WsprDaemon station with a local RX888, KiwiSDRs or both into a bare-metal (repo)
+Sigmond install, and can put it back. It runs on x86-64, and on 64-bit ARM such as a Raspberry Pi (see
+[KiwiSDRs and Raspberry Pi](#kiwisdrs-and-raspberry-pi)). It is generalized from the hand conversion of KJ6MKI (RAC 84) on
 2026-10-27/28, plus everything that station's first align, first reboot and first weeks turned up
 (2026-11-11/12).
 
@@ -90,6 +91,37 @@ Operators add their own channels to WD's radiod conf: VK5ARG had `[HFAPRS]`, `[S
 It keeps a dated backup beside the conf, skips sections already present (so it is safe to re-run), restarts radiod and prints its `[name] N channels started` lines. If WD had several radiod instances and Sigmond's names don't match them, it doesn't guess: it lists the sections to move by hand. The operator's own decoders for those streams have to be restarted on their side.
 
 **Do not put channels in `radiod@<instance>.conf.d/`.** radiod reads `radiod@<instance>.conf` **or** the `.conf.d` directory, never both (ka9q-radio `radio.c` `loadconfig`). While the `.conf` file exists, which it always does under Sigmond, every fragment in the directory is silently ignored. Sigmond's generated header currently says the opposite; that is a Sigmond bug. VK5ARG's operator followed that header and his restart picked up nothing. `verify` FAILs on any `*.conf` file in a `.conf.d` that sits beside a `.conf`, and on any carried-over channel that is missing from the new conf.
+
+## KiwiSDRs and Raspberry Pi
+
+Sigmond's `wspr-recorder` records WSPR and FST4W from a Kiwi. `check` shows what each Kiwi will become, and `install`
+writes one recorder instance for each Kiwi that `WSPR_SCHEDULE` uses, directly or through a `MERG_` receiver:
+`/etc/wspr-recorder/<ID>.toml` and `env/<ID>.env`, with the address, password, grid and bands from `wsprdaemon.conf`.
+
+A station with only Kiwis gets `wspr-recorder` and `hs-uploader`, and no radiod. `smd bringup` has no profile for such a
+station, so `install` does those steps itself. `post` and `verify` then skip everything about radiod, the RX888, CPU
+isolation and clocks. `verify` checks instead that each Kiwi gives the recorder all its channels.
+
+What is different from WsprDaemon:
+
+- **Names.** Sigmond needs a separate reporter name for each receiver. The first Kiwi keeps its callsign. Another Kiwi
+  with the same callsign gets `/K2`, `/K3` and so on (`-K2` if the callsign already has a slash), which is a new name on
+  wsprnet.org. Beside an RX888 that reports under the callsign, the first Kiwi becomes `/K1`.
+- **No merging.** The receivers in a `MERG_` each report their own spots.
+- **Bands are fixed.** Sigmond can't change a Kiwi's bands by time of day yet. If WD's schedule did, each Kiwi keeps as
+  many bands as WD used at once, choosing those it used for the most hours, and records them all day.
+- **No FT8, FT4 or WWV from a Kiwi**, and nothing above 30 MHz.
+- **Fixed gain.** `KIWI_AGC_LIST` doesn't carry over: Sigmond uses the 60 dB fixed gain that is WD's default.
+- **Noise adjustments.** A `DEFAULT:` adjustment carries over. Per-band ones don't.
+- **The clock matters.** Sigmond times Kiwi audio by the computer's clock, so `check` warns if it isn't synchronized.
+
+To change a Kiwi later, edit its `.toml` and restart `wspr-recorder@<ID>`. It can't be a `[[receiver]]` in
+`site-profile.toml` yet, and `smd admin instance enable` refuses it because it has no radiod.
+
+On ARM, the operating system must be 64-bit: `check` looks at the system (`dpkg --print-architecture`), not the kernel,
+because Raspberry Pi OS can run a 32-bit system on a 64-bit kernel. Sigmond builds its decoders on the computer itself.
+With less than 1 GB of memory, the recorders get `wspr-recorder`'s settings for small computers. An RX888 on ARM has not
+been tried.
 
 ## CPU clock policy
 
