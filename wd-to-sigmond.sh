@@ -32,14 +32,14 @@
 #   wd-to-sigmond.sh restore [--check]     put the station back on WsprDaemon from the bundle
 #
 # install options:
+#   Each Kiwi that WSPR_SCHEDULE uses gets its own wspr-recorder instance (WSPR and FST4W; no FT8/FT4 on a Kiwi).
+#   A station with only Kiwis gets no radiod and no bring-up profile.
 #   --profile NAME     sigmond bring-up profile (default wd: radiod, ka9q-web, wspr-recorder, psk-recorder;
 #                      hf-timestd is added only where wsprdaemon.conf recorded WWV)
 #   --reporter ID      default: REPORTER_ID from wsprdaemon.conf
 #   --grid LOCATOR     default: REPORTER_GRID from wsprdaemon.conf
 #   --callsign CALL    default: the reporter id up to the first '/' or '-'
 #   --yes              no prompts
-#   Each Kiwi that WSPR_SCHEDULE uses gets its own wspr-recorder instance (WSPR and FST4W; no FT8/FT4 on a Kiwi).
-#   A station with only Kiwis gets no radiod and no bring-up profile.
 #
 # post options:
 #   --manifest FILE    align to, and record, the release candidate FILE describes, not the newest blessed release.
